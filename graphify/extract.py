@@ -11471,7 +11471,7 @@ def _resolve_rust_associated_fn_calls(
         )
         and rc.get("callee")
         and rc.get("caller_nid")
-        and str(rc.get("source_file", "")).endswith(".rs")
+        and effective_suffix(str(rc.get("source_file", ""))).lower() == ".rs"
     ]
     chain_raw = [
         rc
@@ -11480,7 +11480,7 @@ def _resolve_rust_associated_fn_calls(
         if rc.get("rust_chain_factory_callee")
         and rc.get("callee")
         and rc.get("caller_nid")
-        and str(rc.get("source_file", "")).endswith(".rs")
+        and effective_suffix(str(rc.get("source_file", ""))).lower() == ".rs"
     ]
     if not raw and not chain_raw:
         return
@@ -11492,7 +11492,7 @@ def _resolve_rust_associated_fn_calls(
     nid_to_file: dict[str, str] = {}
     for n in all_nodes:
         sfile = str(n.get("source_file") or "")
-        if not sfile.endswith(".rs"):
+        if effective_suffix(sfile).lower() != ".rs":
             continue
         nid = n.get("id")
         if not nid:
@@ -11509,7 +11509,7 @@ def _resolve_rust_associated_fn_calls(
     file_nid_by_path: dict[str, str] = {}
     for n in all_nodes:
         sfile = str(n.get("source_file") or "")
-        if sfile.endswith(".rs") and n.get("label") == Path(sfile).name:
+        if effective_suffix(sfile).lower() == ".rs" and n.get("label") == Path(sfile).name:
             file_nid_by_path[sfile] = str(n.get("id", ""))
     file_path_by_nid = {v: k for k, v in file_nid_by_path.items()}
     for e in all_edges:
