@@ -33,11 +33,13 @@ keeps the graph it has today.
 """
 from __future__ import annotations
 
+from .rcfile import effective_suffix
+
 _PASCAL_SUFFIXES = (".pas", ".pp", ".dpr", ".dpk", ".inc")
 
 
 def _is_pascal(source_file: object) -> bool:
-    return isinstance(source_file, str) and source_file.lower().endswith(_PASCAL_SUFFIXES)
+    return isinstance(source_file, str) and effective_suffix(source_file).lower() in _PASCAL_SUFFIXES
 
 
 def resolve_pascal_base_classes(

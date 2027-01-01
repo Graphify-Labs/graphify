@@ -23,7 +23,7 @@ multi-thousand-file corpus is not the same bet.
 """
 from __future__ import annotations
 
-_PASCAL_SUFFIXES = (".pas", ".pp", ".dpr", ".dpk", ".inc")
+from .pascal_class_resolution import _is_pascal
 
 
 def _pascal_raw_calls(per_file: list[dict]) -> list[dict]:
@@ -34,7 +34,7 @@ def _pascal_raw_calls(per_file: list[dict]) -> list[dict]:
         for rc in result.get("raw_calls", []):
             if not isinstance(rc, dict):
                 continue
-            if str(rc.get("source_file", "")).endswith(_PASCAL_SUFFIXES):
+            if _is_pascal(rc.get("source_file")):
                 calls.append(rc)
     return calls
 
