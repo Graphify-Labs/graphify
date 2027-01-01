@@ -751,3 +751,50 @@ version = "0.1.0"
         assert edge["relation"] == "crate_depends_on"
         assert edge["context"] == "cargo_dependency"
         assert edge["confidence"] == "EXTRACTED"
+
+
+def test_cargo_introspect_ignores_invalid_workspace_member_patterns_and_empty_name(tmp_path):
+    """Empty, absolute, or parent-escaping member globs and empty crate names do not crash."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _write_manifest(
+        outside / "Cargo.toml",
+        """
+[package]
+name = "outside"
+version = "0.1.0"
+""",
+    )
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "app").mkdir()
+    _write_manifest(
+        ws / "app" / "Cargo.toml",
+        """
+[package]
+name = "app"
+version = "0.1.0"
+""",
+    )
+    (ws / "blank").mkdir()
+    _write_manifest(
+        ws / "blank" / "Cargo.toml",
+        """
+[package]
+name = ""
+version = "0.1.0"
+""",
+    )
+    _write_manifest(
+        ws / "Cargo.toml",
+        f"""
+[workspace]
+members = ["", "   ", "{outside.as_posix()}", "../outside", "app", "blank"]
+""",
+    )
+
+    result = introspect_cargo(ws)
+
+    assert [node["id"] for node in result["nodes"]] == ["crate:app"]
+    assert result["edges"] == []
