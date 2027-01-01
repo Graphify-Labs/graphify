@@ -314,3 +314,54 @@ def test_pom_inherits_groupid_and_resolves_properties(tmp_path):
                  if d.get("relation") == "depends_on"}
     assert frozenset(("org.acme:acme-server", "org.acme:acme-rsc")) in dep_edges
     assert frozenset(("org.acme:acme-web", "org.acme:acme-server")) in dep_edges
+
+
+def test_pom_strips_and_resolves_artifact_id(tmp_path):
+    """Multiline/whitespace artifactId must be stripped like groupId and dependency artifactId."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <groupId>com.example</groupId>
+  <artifactId>
+    my-service
+  </artifactId>
+  <version>1.0.0</version>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:my-service"
+
+
+def test_pom_ignores_whitespace_only_artifact_id(tmp_path):
+    """A whitespace-only <artifactId> must not emit a bogus package node."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <groupId>com.example</groupId>
+  <artifactId>   </artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert res["nodes"] == []
+    assert res["edges"] == []
+
+
+def test_pom_resolves_property_in_artifact_id(tmp_path):
+    """Maven property placeholders in <artifactId> should be resolved like groupId/version."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <svc.name>billing-api</svc.name>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${svc.name}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:billing-api"

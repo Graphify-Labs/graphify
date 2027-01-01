@@ -298,7 +298,7 @@ def _parse_pom(text: str) -> dict | None:
         for element in root.iter():
             if isinstance(element.tag, str) and element.tag.startswith(namespace):
                 element.tag = element.tag[len(namespace):]
-    aid = root.findtext("artifactId")
+    aid = (root.findtext("artifactId") or "").strip()
     gid = root.findtext("groupId") or root.findtext("parent/groupId")
     version = root.findtext("version") or root.findtext("parent/version")
     if not aid:
@@ -314,14 +314,19 @@ def _parse_pom(text: str) -> dict | None:
         ("project.parent.groupId", root.findtext("parent/groupId")),
         ("project.parent.version", root.findtext("parent/version")),
     ):
-        if value:
+        if value and value.strip():
             props.setdefault(key, value.strip())
 
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
-        return re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), value.strip())
+        resolved = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), value.strip())
+        return resolved.strip()
 
+    aid = _resolve(aid)
+    if not aid:
+        return None
+    props["project.artifactId"] = aid
     gid = _resolve(gid)
     version = _resolve(version)
     name = f"{gid}:{aid}" if gid else aid
