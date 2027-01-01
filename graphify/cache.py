@@ -2545,10 +2545,12 @@ def drop_unreported_chunk_sources(out_dir: Path, root: Path) -> tuple[list[str],
     ``coverage`` map. A file it never opened can still get nodes guessed from its
     name, and has no entry (or 0), so a check of the reported counts alone passes it
     and the guesses are cached as a complete extraction. This finds every file in
-    ``.graphify_uncached.txt`` that is non-empty on disk, is not an image (images
-    have no line count) and has no positive count; drops what the chunk files
-    attribute to it; and returns those files, verbatim, for the caller to mark
-    partial so the next ``--update`` re-dispatches them.
+    ``.graphify_uncached.txt`` that is non-empty on disk and has no positive count;
+    drops what the chunk files attribute to it; and returns those files, verbatim,
+    for the caller to mark partial so the next ``--update`` re-dispatches them.
+    Images are included: line-count validation skips them (they have no line count),
+    so the coverage contract (1 once viewed, 0 or missing when unread) is what
+    keeps an unopened image from being cached as complete (#6289).
 
     Items are dropped by ``source_file``, never by id: a file that was read can
     mint the same deterministic id. An edge or hyperedge from a file that was read
@@ -2557,8 +2559,6 @@ def drop_unreported_chunk_sources(out_dir: Path, root: Path) -> tuple[list[str],
     follow the contract, so files it holds items for are not judged; with no map
     anywhere, nothing is. Returns ``(unread_files, dropped_item_count)``.
     """
-    from graphify.detect import IMAGE_EXTENSIONS
-
     out_dir, root = Path(out_dir), Path(root)
     dispatched_file = out_dir / ".graphify_uncached.txt"
     if not dispatched_file.exists():
@@ -2596,8 +2596,7 @@ def drop_unreported_chunk_sources(out_dir: Path, root: Path) -> tuple[list[str],
     dispatched = [line for line in dispatched_file.read_text(encoding="utf-8").splitlines() if line]
     unread = [
         f for f in dispatched
-        if Path(f).suffix.lower() not in IMAGE_EXTENSIONS
-        and covered.get(key(f), 0) == 0 and key(f) not in unjudged
+        if covered.get(key(f), 0) == 0 and key(f) not in unjudged
         and full(f).is_file() and full(f).stat().st_size > 0
     ]
     if not unread:
