@@ -564,16 +564,23 @@ class CsharpNameResolver:
             return None
         return _pick_nearest_candidate(candidates, source_file)
 
+    def _has_in_scope_alias(
+        self, label: str, source_node: dict, source_file: str
+    ) -> bool:
+        return any(
+            self._using_in_scope(scope_kind, scope_id, source_node)
+            for _target_fqn, scope_kind, scope_id in self.aliases_by_file.get(
+                source_file, {}
+            ).get(label, [])
+        )
+
     def _resolve_alias(self, label: str, source_node: dict, source_file: str) -> str | None:
         hits = set()
         for target_fqn, scope_kind, scope_id in self.aliases_by_file.get(source_file, {}).get(label, []):
             if not self._using_in_scope(scope_kind, scope_id, source_node):
                 continue
             base_fqn = _strip_trailing_csharp_generic_args(html.unescape(target_fqn))
-            namespace, sep, simple_name = base_fqn.rpartition(".")
-            if not sep:
-                simple_name = namespace
-                namespace = ""
+            namespace, _sep, simple_name = base_fqn.rpartition(".")
             if not simple_name:
                 continue
             hit = self._lookup_type((namespace, simple_name), source_file)
@@ -719,7 +726,7 @@ class CsharpNameResolver:
                     if holder is None:
                         break
                 return holder, True
-            if decisive and first not in self.aliases_by_file.get(source_file, {}):
+            if decisive and not self._has_in_scope_alias(first, source_node, source_file):
                 return None, True
             qualifier, _, name = label.rpartition(".")
             qualified = self.resolve_qualified(name, qualifier, source_node, source_file)
@@ -731,7 +738,7 @@ class CsharpNameResolver:
         enclosing_hit, enclosing_decisive = self._resolve_in_enclosing_types(label, source_node)
         if enclosing_decisive:
             return enclosing_hit, True
-        if label in self.aliases_by_file.get(source_file, {}):
+        if self._has_in_scope_alias(label, source_node, source_file):
             return self._resolve_alias(label, source_node, source_file), True
         candidates: list[str] = []
         for namespace in self._scopes_for(source_node, source_file):
