@@ -46,6 +46,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "php": ".php",
     "pascal": ".pas", "delphi": ".pas", "freepascal": ".pas",
     "sql": ".sql",
+    "apexlang": ".apx",
     "python": ".py",
     "javascript": ".js", "js": ".js",
     "typescript": ".ts", "ts": ".ts",
@@ -287,15 +288,29 @@ def effective_suffix(path: Path | str) -> str:
     return active.get(suffix.lower(), suffix)
 
 
-def cache_salt(path: Path | str) -> str | None:
-    """Extra cache-key material for a remapped file, else ``None``.
+# Extractor revisions that change a language's output for unchanged bytes.
+# `graphify update` decides what to re-extract from the incremental manifest,
+# which records this salt and not the AST cache schema, so bumping
+# `_AST_CACHE_SCHEMA` alone leaves unchanged files on their old graph.
+# Bump a value here when its extractor's output changes; the next update then
+# re-extracts those files once. `.sql` covers every SQL file, because the
+# Oracle view, EDITIONABLE table and ORDS recovery apply to any SQL source.
+EXTRACTOR_REVISIONS: dict[str, str] = {
+    ".sql": "oracle-views-ords-v2",
+    ".apx": "apexlang-corpus-v3",
+}
 
-    An AST cache entry is keyed by content, and the same bytes parse to a
-    different graph under a different extractor — so a ``.inc`` cached as
-    Pascal must not be served once the project declares it PHP.
+
+def cache_salt(path: Path | str) -> str | None:
+    """Identity shared by the per-file AST cache and incremental manifest.
+
+    A remapped file uses a different parser even if its bytes did not change,
+    and a language listed in ``EXTRACTOR_REVISIONS`` carries its revision.
     """
-    active = _active()
-    if not active:
-        return None
-    target = active.get(Path(path).suffix.lower())
+    suffix = Path(path).suffix
+    target = _active().get(suffix.lower())
+    language = (target or suffix).lower()
+    revision = EXTRACTOR_REVISIONS.get(language)
+    if revision:
+        return f"language={language};extractor={revision}"
     return f"language={target}" if target else None
