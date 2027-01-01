@@ -7247,6 +7247,14 @@ def _resolve_python_member_calls(
                 ):
                     continue
             plain_imported_by_filenode.setdefault(src, set()).add(target)
+            # #6427 split the plain-import maps: the capitalized-receiver arm reads
+            # plain_bound_by_filenode, not plain_imported_by_filenode, so an
+            # unaliased `from pkg import CapMod` submodule must be recorded here too
+            # or `CapMod.run()` stays unresolved. The candidate already cleared the
+            # local-class and package-class precedence guards above, so binding it is
+            # safe; a branch-conditional rebind of a submodule name is not tracked
+            # (an unsupported corner, as for other submodule-import edge cases).
+            plain_bound_by_filenode.setdefault(src, set()).add(target)
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
