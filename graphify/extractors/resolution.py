@@ -14,6 +14,7 @@ from graphify.extractors.base import (  # noqa: F401
     _read_source_text,
     _read_text,
 )
+from graphify.extractors.plsql import SQL_SUFFIXES
 from graphify.extractors.python_scope import _python_param_shadow_checker
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
@@ -1447,7 +1448,7 @@ def _is_type_like_definition(node: dict) -> bool:
         return False
     # A dotted label names a namespace or module in most languages, but a SQL
     # table is `schema.name`: it is a type-like definition a reference can bind to.
-    if "." in label and not str(node.get("source_file", "")).lower().endswith(".sql"):
+    if "." in label and effective_suffix(str(node.get("source_file") or "")).lower() not in SQL_SUFFIXES:
         return False
     return node.get("file_type") == "code"
 

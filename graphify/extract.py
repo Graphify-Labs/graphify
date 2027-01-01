@@ -105,6 +105,7 @@ from graphify.extractors.solidity import (  # noqa: F401
     resolve_solidity_inherited_calls,
     resolve_solidity_type_references,
 )
+from graphify.extractors.plsql import SQL_SUFFIXES as _SQL_SUFFIXES, resolve_plsql_calls
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
@@ -5413,7 +5414,7 @@ def _canonicalize_csharp_namespace_nodes(all_nodes: list[dict], all_edges: list[
 # env var are distinct) and folding manufactures false edges / super-hubs (#1581).
 _CASE_INSENSITIVE_EXTS = frozenset({
     ".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phps",  # PHP fns/classes
-    ".sql",                                                          # SQL identifiers
+    *_SQL_SUFFIXES,                                                  # SQL and PL/SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
     ".cbl", ".cob", ".cobol", ".cpy",
     ".vb",
@@ -5467,7 +5468,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".ex": "elixir", ".exs": "elixir",
     ".jl": "julia",
     ".dart": "dart",
-    ".sql": "sql",
+    **dict.fromkeys(sorted(_SQL_SUFFIXES), "sql"),
     ".sh": "shell", ".bash": "shell", ".zsh": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
 }
@@ -6069,7 +6070,7 @@ def _rewire_unique_stub_nodes(
     real_by_id = {node.get("id"): node for node in nodes if node.get("source_file")}
     for stub in stubs:
         stub_id = str(stub.get("id", ""))
-        if not stub_id or not str(stub.get("origin_file", "")).lower().endswith(".sql"):
+        if not stub_id or _lang_family(stub.get("origin_file")) != "sql":
             continue
         if _lang_family(real_by_id.get(remap.get(stub_id), {}).get("source_file")) not in (None, "sql"):
             del remap[stub_id]  # a same-named definition in another language is not this table
@@ -12763,6 +12764,15 @@ register_language_resolver(
 )
 
 
+# PL/SQL calls between packages, routines and triggers. The shared call pass skips
+# them: a name binds by its package and schema, not by a corpus-wide match.
+register_language_resolver(
+    LanguageResolver(
+        "plsql_calls", _SQL_SUFFIXES | {s.upper() for s in _SQL_SUFFIXES}, resolve_plsql_calls
+    )
+)
+
+
 # Inline markdown link: [text](target "optional title"). The negative lookbehind
 # excludes images (![alt](src)), handled separately by _MD_IMAGE_RE (#1057).
 # The target stops at whitespace/closing paren so an optional "title" after the
@@ -13866,7 +13876,7 @@ _DISPATCH: dict[str, Any] = {
     ".sv": extract_verilog,
     ".svh": extract_verilog,
     ".vh": extract_verilog,
-    ".sql": extract_sql,
+    **dict.fromkeys(sorted(_SQL_SUFFIXES), extract_sql),
     ".md": extract_markdown,
     ".mdx": extract_markdown,
     ".qmd": extract_markdown,
@@ -13920,7 +13930,7 @@ _EXTRA_FOR_EXTENSION = {
     ".erl": "erlang",
     ".hrl": "erlang",
     ".escript": "erlang",
-    ".sql": "sql",
+    **dict.fromkeys(sorted(_SQL_SUFFIXES), "sql"),
     ".tf": "terraform",
     ".tfvars": "terraform",
     ".hcl": "terraform",
@@ -16264,6 +16274,10 @@ def extract(
         # cited file as evidence; a global name match here would mint a `calls`
         # edge from a heading to whatever shares the name.
         if rc.get("language") == "markdown":
+            continue
+        # A PL/SQL name is looked up in the caller's package, then its schema;
+        # resolve_plsql_calls does that with the package facts on the nodes.
+        if rc.get("language") == "plsql":
             continue
         # A Solidity name is visible only through the caller contract's own
         # bases; resolve_solidity_inherited_calls binds those. A corpus-wide
