@@ -11,6 +11,43 @@ from graphify.dedup import (
 )
 
 
+# ── normalized path cache ────────────────────────────────────────────────────
+
+def test_dedup_caches_normalized_path_segments_per_source_file(monkeypatch):
+    """Deduplication asks for each source file's slugified path repeatedly; normalize_id
+    must run once per path segment, not once per symbol per collision pass (#6390)."""
+    import graphify.dedup as dedup
+
+    dedup._normalized_path_segments.cache_clear()
+    dedup._normalized_extension.cache_clear()
+    original = dedup.normalize_id
+    calls = 0
+
+    def counted(value):
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(dedup, "normalize_id", counted)
+    nodes = [
+        {
+            "id": f"src_lib_core_item{i}",
+            "label": f"item{i}",
+            "file_type": "code",
+            "source_file": "src/lib/core.py",
+        }
+        for i in range(1000)
+    ]
+
+    kept, _ = deduplicate_entities(nodes, [], communities={})
+
+    assert len(kept) == 1000
+    # Three path segments once, plus at most a handful of other lookups.
+    assert calls <= 10
+    dedup._normalized_path_segments.cache_clear()
+    dedup._normalized_extension.cache_clear()
+
+
 # ── entropy gate ─────────────────────────────────────────────────────────────
 
 def test_entropy_short_label_low():
