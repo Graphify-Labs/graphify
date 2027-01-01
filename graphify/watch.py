@@ -4314,7 +4314,7 @@ def _rebuild_code_inner(
                         "_rust_impl_key", "_rust_declaration_count", "_rust_ret",
                         "_ts_public_twin", "_py_property", "_java_ret", "_java_type", "_java_anonymous",
                         "_ts_fields", "_ts_static_fields", "_ts_static_returns", "_ts_property_shape",
-                        "_ts_required_direct_methods",
+                        "_ts_required_direct_methods", "_ts_static_method",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
                         "_go_package_path",
                     ):

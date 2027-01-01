@@ -211,8 +211,10 @@ modules reached by the fresh batch's imports and re-exports. It follows
 re-export chains and imports used by re-exported local bindings. Unchanged
 files supply resolver facts only, with their existing graph nodes and edges
 retaining source ownership. This lets a changed caller resolve through a
-barrel exactly as in a full build. The live module inventory accepts both bare
-file labels and directory-qualified labels used to disambiguate duplicate
+barrel exactly as in a full build. Both incremental commands also preserve
+`_ts_static_method` on unchanged methods so that `new Box()` cannot be
+redirected to a static method named `constructor`. The live module inventory
+accepts both bare file labels and directory-qualified labels used to disambiguate duplicate
 basenames. Rebuild graphs already missing these edges with `graphify update . --force`.
 
 Semantic response recovery requires one authoritative graph fragment. Multiple

@@ -128,6 +128,32 @@ def test_factory_receiver_matches_a_full_build(tmp_path: Path, case: str, comman
     )
 
 
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+@pytest.mark.parametrize("suffix", ["js", "ts"])
+def test_static_constructor_survives_caller_edit(tmp_path: Path, command: str, suffix: str) -> None:
+    def make_targets() -> set[str]:
+        return {t for s, t, r, _ in _edges(_graph(tmp_path)) if s == "use_make" and r == "calls"}
+
+    # Only the caller changes. Both method declarations come from the saved graph.
+    module = "./box.js" if suffix == "js" else "./box"
+    imports = f"import {{ Box, Plain }} from '{module}';\n"
+    caller = f"use.{suffix}"
+    _write(tmp_path, {
+        f"box.{suffix}": (
+            "export class Box { static constructor() { return 42 } }\n"
+            "export class Plain { constructor() {} }\n"
+        ),
+        caller: imports + "export function make() { return new Box() }\n",
+    })
+    _run(tmp_path, command)
+    assert make_targets() == {"box_box"}
+
+    _write(tmp_path, {caller: imports + "export function make() { return [new Box(), new Plain()] }\n"})
+    _run(tmp_path, command)
+
+    assert make_targets() == {"box_box", "box_plain_constructor"}
+
+
 def _class_node(result: dict, label: str) -> dict:
     return next(n for n in result["nodes"] if n.get("label") == label)
 
