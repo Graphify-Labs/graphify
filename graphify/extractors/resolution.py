@@ -1668,6 +1668,7 @@ def _apply_symbol_resolution_facts(
         ): edge
         for edge in edges
     }
+    ts_repeat_lines: dict[tuple, set[int]] = {}
 
     def add_edge(
         source: str, target: str, relation: str, context: str, line: int, source_path: Path,
@@ -1676,6 +1677,8 @@ def _apply_symbol_resolution_facts(
     ) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
+            if relation == "calls" and effective_suffix(source_path) in (".ts", ".tsx", ".mts", ".cts"):
+                ts_repeat_lines.setdefault(key, set()).add(line)
             # One edge per symbol, but `from .core import helper` and `from .core
             # import helper as assist` bind two names to it: keep them all.
             if python_reexport_name is not None:
@@ -2432,6 +2435,17 @@ def _apply_symbol_resolution_facts(
             use_fact.line,
             use_fact.file_path,
         )
+
+    if ts_repeat_lines:
+        from graphify.build import _fold_also_seen
+
+        # Fold each dependency once, not once per call in a hot caller.
+        for key, lines in ts_repeat_lines.items():
+            edge = existing_edges[key]
+            _fold_also_seen(edge, {"also_seen": [
+                {"confidence": "EXTRACTED", "source_file": edge["source_file"], "source_location": f"L{line}"}
+                for line in sorted(lines)
+            ]})
 
 def _parse_js_tree(path: Path):
     try:

@@ -121,3 +121,30 @@ def test_local_alias_does_not_shadow_the_import_path(tmp_path: Path):
             for edge in result["edges"] if edge["relation"] == "calls"} == {
         ("factory()", "save()", "target.ts"),
     }
+
+
+@pytest.mark.parametrize(("body", "real_line"), [
+    ("export function run(save: () => void) { save(); }\n", 3),
+    ("export const run = persist => persist();\n", 3),
+    ("export function run({ persist }: { persist: () => void }) { persist(); }\n", 3),
+    ("export function run() {\n  [1].map((persist: any) => persist());\n}\n", 5),
+])
+def test_parameter_is_neither_a_named_import_nor_an_export_name(
+    tmp_path: Path, body: str, real_line: int,
+):
+    target = tmp_path / "target.ts"
+    target.write_text("export function save() {}\n", encoding="utf-8")
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import { save as persist } from './target';\n"
+        + body
+        + "export function real() { persist(); }\n",
+        encoding="utf-8",
+    )
+    result = extract([caller, target], root=tmp_path, cache_root=tmp_path, parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    assert {
+        (nodes[edge["source"]]["label"], edge["source_location"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls" and nodes[edge["target"]].get("source_file") == "target.ts"
+    } == {("real()", f"L{real_line}")}

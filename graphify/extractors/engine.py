@@ -5600,7 +5600,7 @@ def _js_local_bound_cache_clear() -> None:
     _JS_LOCAL_BOUND_CACHE.clear()
 
 
-def _js_local_bound_names_uncached(func_node, source: bytes) -> set[str]:
+def _js_parameter_names(func_node, source: bytes) -> set[str]:
     bound: set[str] = set()
     params = func_node.child_by_field_name("parameters")
     if params is not None:
@@ -5612,6 +5612,11 @@ def _js_local_bound_names_uncached(func_node, source: bytes) -> set[str]:
     solo = func_node.child_by_field_name("parameter")
     if solo is not None:
         _js_collect_pattern_idents(solo, source, bound)
+    return bound
+
+
+def _js_local_bound_names_uncached(func_node, source: bytes) -> set[str]:
+    bound = _js_parameter_names(func_node, source)
 
     def walk(n) -> None:
         for c in n.children:
@@ -17220,16 +17225,18 @@ def _extract_generic(
                 elif (ts_callable_scopes is not None and not is_member_call
                       and func_node is not None and func_node.type == "identifier"
                       and node.type == "call_expression"):
-                    # A `const alias = localFn` call outside the indexed nested
-                    # bodies: the alias binds in a nested scope, the target is a
-                    # module-level function declaration. No offsets registered -
-                    # this adds a channel without touching the #5614 machinery.
                     binding = _js_receiver_binding_scope(
                         func_node, callee_name, source, ts_property_receiver_bindings,
                         for_property_alias=True,
                     )
                     if binding is not None and binding.type != "program":
-                        if local_target := ts_local_alias_at(binding, callee_name, node):
+                        if (binding.type in _JS_SCOPE_BOUNDARY
+                                and callee_name in _js_parameter_names(binding, source)):
+                            # The symbol-facts pass reparses top-level bodies.
+                            # Don't let it reintroduce a call through a parameter.
+                            ts_local_binding = binding
+                            ts_callable_scopes.local_call_offsets.add(node.start_byte)
+                        elif local_target := ts_local_alias_at(binding, callee_name, node):
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
