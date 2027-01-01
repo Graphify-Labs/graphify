@@ -24,6 +24,7 @@ disambiguation, so node ids and raw_call caller_nids are final.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 
 from .build import _is_file_node_label
@@ -57,7 +58,7 @@ def _ruby_lookup_unsafe(node: dict | None) -> bool:
 _BARE_CONST_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*$")
 
 
-def _ruby_raw_calls(per_file: list[dict]) -> list[dict]:
+def _ruby_raw_calls(per_file: list[dict], node_by_id: dict[str, dict]) -> list[dict]:
     calls: list[dict] = []
     for result in per_file:
         if not isinstance(result, dict):
@@ -65,6 +66,11 @@ def _ruby_raw_calls(per_file: list[dict]) -> list[dict]:
         for rc in result.get("raw_calls", []):
             if not isinstance(rc, dict):
                 continue
+            if not rc.get("source_file"):
+                # A cached call can lack its file. Only accept it if its caller
+                # proves the source is Ruby, and leave the cached record intact.
+                caller = node_by_id.get(str(rc.get("caller_nid", "")), {})
+                rc = {**rc, "source_file": caller.get("source_file")}
             sf = str(rc.get("source_file", ""))
             if sf.endswith((".rb", ".rake")):
                 calls.append(rc)
@@ -314,7 +320,28 @@ def resolve_ruby_member_calls(
             fq_label_map.setdefault(tuple(segs), []).append(nid)
             last_segment_map.setdefault(segs[-1], []).append(nid)
 
-    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    raw_calls = _ruby_raw_calls(per_file, node_by_id)
+    # Match unlocated calls by occurrence within each group. Counting from
+    # one on both passes preserves multiplicity without duplicating a replay.
+    occurrences: Counter[tuple] = Counter()
+
+    def _edge_key(source: object, target: object, relation: object,
+                  context: object, record: dict) -> tuple:
+        if relation != "calls":
+            return source, target, relation
+        path = record.get("source_file") or ""
+        line = record.get("source_location")
+        key = (source, target, context or "call", path, line)
+        if path and line:
+            return key
+        occurrences[key] += 1
+        return (*key, occurrences[key])
+
+    existing = {
+        _edge_key(e.get("source"), e.get("target"), e.get("relation"), e.get("context"), e)
+        for e in all_edges
+    }
+    occurrences.clear()
 
     def _unique_class(name: str) -> str | None:
         nids = class_def_nids.get(_key(name), [])
@@ -346,9 +373,12 @@ def resolve_ruby_member_calls(
               relation: str = "calls", context: str = "call") -> None:
         if not caller or not target or caller == target:
             return
-        if (caller, target) in existing_pairs:
+        if relation == "calls":
+            context = rc.get("context") or context
+        key = _edge_key(caller, target, relation, context, rc)
+        if key in existing:
             return
-        existing_pairs.add((caller, target))
+        existing.add(key)
         all_edges.append({
             "source": caller,
             "target": target,
@@ -417,7 +447,7 @@ def resolve_ruby_member_calls(
     # produces no edge; an unqualified reference with no lexical match falls
     # back to a globally unique last segment, under the same single-definition
     # god-node guard. Ambiguous at any step -> bail, no wrong edge.
-    for rc in _ruby_raw_calls(per_file):
+    for rc in raw_calls:
         if not rc.get("is_mixin"):
             continue
         caller = str(rc.get("caller_nid", ""))
@@ -449,7 +479,7 @@ def resolve_ruby_member_calls(
     # emitted a name-based INFERRED edge; only upgrade that exact edge when the
     # extracted method ownership and inheritance chain prove the same target.
     if ruby_context_complete:
-        for rc in _ruby_raw_calls(per_file):
+        for rc in raw_calls:
             if rc.get("is_mixin") or rc.get("is_member_call") is not False:
                 continue
             caller = str(rc.get("caller_nid", ""))
@@ -469,7 +499,7 @@ def resolve_ruby_member_calls(
             if target is not None and target != caller:
                 _promote_inferred(caller, target, callee, rc)
 
-    for rc in _ruby_raw_calls(per_file):
+    for rc in raw_calls:
         if not rc.get("is_member_call"):
             continue
         caller = str(rc.get("caller_nid", ""))
@@ -490,7 +520,7 @@ def resolve_ruby_member_calls(
                          else _unique_class(recv_raw))
             if class_nid is not None:
                 if callee == "new":
-                    _emit(caller, class_nid, rc)
+                    _emit(caller, class_nid, rc, context="constructor")
                 else:
                     # Emit to the singleton/instance method the class owns
                     # (`def self.call`, which the extractor indexes); otherwise

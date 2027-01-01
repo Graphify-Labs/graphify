@@ -14585,7 +14585,8 @@ def _redirect_construction_calls_to_constructors(
     # The graph builder folds distinct sites into also_seen. Only collapse
     # copies of the same site here, including explicit constructor calls.
     def site(edge: dict, target: str) -> tuple:
-        return (edge["source"], target, edge.get("source_file"), edge.get("source_location"))
+        return (edge["source"], target, edge.get("context") or "call",
+                edge.get("source_file"), edge.get("source_location"))
 
     existing_calls = {
         site(e, e["target"]) for e in all_edges if e.get("relation") == "calls"
@@ -14598,6 +14599,10 @@ def _redirect_construction_calls_to_constructors(
         if ctor is None or ctor == e.get("source"):
             # No explicit constructor to move onto, or the move would make the
             # constructor call itself (a self-loop); leave the class edge as is.
+            continue
+        # Without a complete site we cannot prove two calls are duplicates.
+        if not e.get("source_file") or not e.get("source_location"):
+            e["target"] = ctor
             continue
         key = site(e, ctor)
         if key in existing_calls:
