@@ -453,7 +453,10 @@ def test_diagnose_multigraph_cli_undirected_override(monkeypatch, tmp_path: Path
     assert "post_build_graph_type: Graph" in out
 
 
-def test_diagnose_multigraph_cli_max_examples_zero(monkeypatch, tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("max_examples_args", [["--max-examples", "0"], ["--max-examples=0"]])
+def test_diagnose_multigraph_cli_max_examples_zero(
+    monkeypatch, tmp_path: Path, capsys, max_examples_args: list[str]
+) -> None:
     graph_path = tmp_path / "graph.json"
     graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
@@ -466,14 +469,51 @@ def test_diagnose_multigraph_cli_max_examples_zero(monkeypatch, tmp_path: Path, 
             "multigraph",
             "--graph",
             str(graph_path),
-            "--max-examples",
-            "0",
+            *max_examples_args,
         ],
     )
 
     mainmod.main()
 
     assert "\nexamples:" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("form", ["space", "equals"])
+def test_diagnose_multigraph_cli_extract_path_forms(
+    monkeypatch, tmp_path: Path, capsys, form: str
+) -> None:
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
+    extract_file = tmp_path / "custom_extract.py"
+    extract_file.write_text(
+        "seen_call_pairs: set[tuple[str, str]] = set()\n",
+        encoding="utf-8",
+    )
+    extract_args = (
+        ["--extract-path", str(extract_file)]
+        if form == "space"
+        else [f"--extract-path={extract_file}"]
+    )
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        [
+            "graphify",
+            "diagnose",
+            "multigraph",
+            f"--graph={graph_path}",
+            "--json",
+            *extract_args,
+        ],
+    )
+
+    mainmod.main()
+
+    payload = json.loads(capsys.readouterr().out)
+    suppression = payload["producer_suppression"]
+    assert suppression["total_sites"] == 1
+    assert suppression["sites"][0]["name"] == "seen_call_pairs"
 
 
 def test_diagnose_multigraph_cli_json_output(monkeypatch, tmp_path: Path, capsys) -> None:
@@ -499,9 +539,18 @@ def test_diagnose_multigraph_cli_json_output(monkeypatch, tmp_path: Path, capsys
         ([], "Usage: graphify diagnose multigraph"),
         (["wrong"], "Usage: graphify diagnose multigraph"),
         (["multigraph", "--graph"], "error: --graph requires a path"),
+        (["multigraph", "--graph", ""], "error: --graph requires a path"),
+        (["multigraph", "--graph="], "error: --graph requires a path"),
         (["multigraph", "--max-examples"], "error: --max-examples requires an integer"),
+        (["multigraph", "--max-examples", ""], "error: --max-examples requires an integer"),
+        (["multigraph", "--max-examples="], "error: --max-examples requires an integer"),
         (["multigraph", "--max-examples", "many"], "error: --max-examples requires an integer"),
+        (["multigraph", "--max-examples=many"], "error: --max-examples requires an integer"),
         (["multigraph", "--max-examples", "-1"], "error: --max-examples must be >= 0"),
+        (["multigraph", "--max-examples=-1"], "error: --max-examples must be >= 0"),
+        (["multigraph", "--extract-path"], "error: --extract-path requires a path"),
+        (["multigraph", "--extract-path", ""], "error: --extract-path requires a path"),
+        (["multigraph", "--extract-path="], "error: --extract-path requires a path"),
         (["multigraph", "--unknown"], "error: unknown diagnose option --unknown"),
     ],
 )
@@ -519,6 +568,32 @@ def test_diagnose_multigraph_cli_usage_errors(
 
     assert exc_info.value.code == 1
     assert expected in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "extract_args",
+    [["--extract-path", ""], ["--extract-path="]],
+)
+def test_diagnose_multigraph_cli_rejects_empty_extract_path_with_valid_graph(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    extract_args: list[str],
+) -> None:
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "diagnose", "multigraph", "--graph", str(graph_path), *extract_args],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        mainmod.main()
+
+    assert exc_info.value.code == 1
+    assert "error: --extract-path requires a path" in capsys.readouterr().err
 
 
 def test_diagnose_multigraph_cli_rejects_conflicting_direction_flags(
