@@ -137,6 +137,8 @@ def _index_members(
     C++'s in-class member declarations, so only a language that needs it may look
     there, and only when no ``method`` of that name exists.
     """
+    from graphify.extractors.csharp import bare_csharp_method_label
+
     by_relation: dict[str, dict[tuple[str, str], list[str]]] = {
         relation: defaultdict(list) for relation in _MEMBER_RELATIONS
     }
@@ -150,7 +152,10 @@ def _index_members(
             owner, member = v, u
         else:
             continue
-        name = _key(merged.nodes[member].get("label"))
+        member_data = merged.nodes[member]
+        raw_label = member_data.get("label")
+        bare_label = bare_csharp_method_label(raw_label, member_data.get("source_file"))
+        name = _key(bare_label if bare_label is not None else raw_label)
         if name:
             by_relation[relation][(owner, name)].append(member)
     return by_relation
@@ -270,10 +275,17 @@ def link_cross_repo_member_calls(merged: "nx.Graph") -> int:
         from graphify.extractors.csharp import CsharpNameResolver
 
         resolver_nodes = [dict(data, id=node) for node, data in merged.nodes(data=True)]
-        resolver_edges = [
-            dict(data, source=source, target=target)
-            for source, target, data in merged.edges(data=True)
-        ]
+        resolver_edges = []
+        for source, target, data in merged.edges(data=True):
+            src = data.get("_src")
+            tgt = data.get("_tgt")
+            if not (
+                isinstance(src, str)
+                and isinstance(tgt, str)
+                and {src, tgt} == {source, target}
+            ):
+                src, tgt = source, target
+            resolver_edges.append(dict(data, source=src, target=tgt))
         csharp_resolver = CsharpNameResolver(resolver_nodes, resolver_edges)
 
     added = 0
