@@ -450,6 +450,12 @@ _SECRET_SHAPE_RE = re.compile(
     # Require a digit so hyphenated prose (`sk-learn-compatible-...`) is left alone.
     r"|(?<![A-Za-z0-9])sk-(?:ant-|proj-)?(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}"
     r"|(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}"
+    # Alibaba Cloud AccessKey ID, Tencent Cloud SecretId and Google OAuth access token.
+    r"|(?<![A-Za-z0-9])LTAI[A-Za-z0-9]{12,24}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])AKID[A-Za-z0-9]{16,40}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])ya29\.[A-Za-z0-9._-]{20,}"
+    # Azure SAS signature query parameter (`?sig=...` / `&sig=...`).
+    r"|(?<=[?&]sig=)[A-Za-z0-9%+/=_-]{20,}"
     # Payload segment may be tiny (`e30` is `{}`).
     r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{10,}"
     r"|(?<=\bBearer )[A-Za-z0-9._~+/=-]{16,}"
@@ -458,7 +464,45 @@ _SECRET_SHAPE_RE = re.compile(
     r"|(?<=://)[^\s/@]*:[^\s?#]*(?=@[^\s@/?#]+)"
 )
 
+# Key/value assignments that carry a secret but have no fixed vendor prefix:
+# `AWS_SECRET_ACCESS_KEY=...`, `password = "..."`, `client_secret: ...`,
+# JSON `"api_key": "..."`, and ADO.NET/libpq connection-string `Password=...`.
+# The key name, separator and quotes are preserved and only the value is
+# replaced. Unquoted values must look like a value (a digit/symbol, or a long
+# letter-only run), which leaves prose like `password: required` and code like
+# `password = os.getenv("DB_PASSWORD")` untouched.
+_SECRET_KEY_VALUE_RE = re.compile(
+    r"(?P<key>(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_.-])*"
+    r"(?:client[_-]?secret|api[_-]?key|apikey|access[_-]?key(?:[_-]?(?:id|secret))?"
+    r"|secret[_-]?key|private[_-]?key|account[_-]?key|shared[_-]?access[_-]?key"
+    r"|auth[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token"
+    r"|password|passwd|pwd|secrets?|tokens?|credentials?"
+    r"|accesskey(?:id|secret)?|accountkey|sharedaccesskey)"
+    r"(?:[_.-][A-Za-z0-9]+)*)(?![A-Za-z0-9])"
+    r"(?P<closequote>[\"']?)"
+    r"(?P<sep>\s*(?::=|=>|[:=])\s*)"
+    r"(?P<value>"
+    r"(?P<q>[\"'])(?P<qval>[^\"'\n]{3,200})(?P=q)"
+    r"|(?P<uval>(?=[^\s,;'\"&<>()\[\]{}]*[0-9_\-./+=!@#$%^&*])[^\s,;'\"&<>()\[\]{}]{6,}"
+    r"|[A-Za-z]{16,})"
+    r")(?=$|[\s,;'\"&)\]}])",
+    re.IGNORECASE,
+)
+
 REDACTED_MARKER = "[redacted]"
+
+
+def _redact_secret_assignments(text: str) -> str:
+    """Redact the value in secret-bearing key/value assignments, keeping the key."""
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = f"{match.group('key')}{match.group('closequote')}{match.group('sep')}"
+        quote = match.group("q")
+        if quote:
+            return f"{prefix}{quote}{REDACTED_MARKER}{quote}"
+        return f"{prefix}{REDACTED_MARKER}"
+
+    return _SECRET_KEY_VALUE_RE.sub(_replace, text)
 
 
 def redact_secrets(text: str | None) -> str:
@@ -467,10 +511,13 @@ def redact_secrets(text: str | None) -> str:
     Applied to free text copied out of source files (docstrings and ``# WHY:``
     style comments) before it becomes a node label, so a token pasted into a
     comment does not land in graph.json / graph.html / GRAPH_REPORT.md.
+    Covers vendor-prefixed tokens, cloud keys, PEM blocks, URL userinfo and
+    secret-bearing key/value assignments (keeping the key name readable).
     """
     if not text:
         return "" if text is None else text
-    return _SECRET_SHAPE_RE.sub(REDACTED_MARKER, str(text))
+    value = _redact_secret_assignments(str(text))
+    return _SECRET_SHAPE_RE.sub(REDACTED_MARKER, value)
 
 
 def sanitize_label(text: str | None) -> str:

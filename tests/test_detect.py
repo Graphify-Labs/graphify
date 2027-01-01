@@ -2275,6 +2275,66 @@ def test_sensitive_flags_plural_tokens_txt():
     assert _is_sensitive(Path("tokens.txt"))
 
 
+# ── #6206: cloud/infra credential files, env suffixes, prod configs, prose ──
+
+def test_sensitive_flags_cloud_and_infra_credential_files():
+    for path in (
+        ".kube/config",
+        "deploy/kubeconfig",
+        "deploy/kubeconfig.yaml",
+        ".docker/config.json",
+        ".azure/msal_token_cache.json",
+        "infra/terraform.tfstate",
+        "infra/terraform.tfstate.backup",
+        "certs/release.keystore",
+        "android/release.jks",
+        "deploy/.sops.yaml",
+    ):
+        assert _is_sensitive(Path(path)), path
+    # Only `.docker/config.json` is the credential store, not build scripts beside it.
+    assert not _is_sensitive(Path(".docker/entrypoint.sh"))
+
+
+def test_sensitive_flags_suffix_env_and_framework_production_configs():
+    for path in (
+        "prod.env.json",
+        "local.env.yaml",
+        "config/staging.env.toml",
+        "appsettings.Production.json",
+        "appsettings.Base.Production.json",
+        "config/application-prod.yml",
+        "config/application-production.properties",
+        "config/database.yml",
+        "app/local_settings.py",
+        "wp-config.php",
+        "config/api_keys.json",
+        "config/auth.json",
+    ):
+        assert _is_sensitive(Path(path)), path
+    # Non-production appsettings and source modules keep their normal treatment.
+    assert not _is_sensitive(Path("appsettings.Development.json"))
+    assert not _is_sensitive(Path("app/env.py"))
+    assert not _is_sensitive(Path("app/database.py"))
+
+
+def test_sensitive_flags_credential_named_prose_but_keeps_topic_notes():
+    # Explicit credential filenames are dropped even in Markdown/RST (#6206).
+    for path in (
+        "prod-api-tokens.md",
+        "db-credentials-runbook.md",
+        "github-personal-access-token.md",
+        "deploy/oauth-secrets.rst",
+    ):
+        assert _is_sensitive(Path(path)), path
+    # Existing topic-slug carve-outs stay intact (see #2106, #3527).
+    for path in (
+        "token-economics-of-recall.md",
+        "password-policy-discussion.md",
+        "TOKENS.md",
+    ):
+        assert not _is_sensitive(Path(path)), path
+
+
 # ── Issue #933: failed-chunk files must not be frozen in manifest ─────────────
 
 def test_save_manifest_skips_semantic_hash_for_files_without_cache(tmp_path):
