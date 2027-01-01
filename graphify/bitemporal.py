@@ -697,7 +697,7 @@ def _blob_lines_at(repo_root: "str | Path", rel_path: str, sha: str) -> "list[st
         # git repository root, which may sit above the scanned subtree.
         out = subprocess.run(
             ["git", "-C", str(repo_root), "show", f"{sha}:./{rel_path}"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
         return None

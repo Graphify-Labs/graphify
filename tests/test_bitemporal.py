@@ -7,6 +7,7 @@ both axes, timeline, stats, and round-trip persistence.
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
@@ -848,3 +849,14 @@ def test_line_moves_compare_offset_times_as_instants(tmp_path):
         assert _loc(bt.as_of_sqlite(db, **q), nid="a") == want, at
         assert bt.neighbors(h, "a", **q)["node"]["source_location"] == want, at
         assert bt.neighbors_sqlite(db, "a", **q)["node"]["source_location"] == want, at
+
+
+def test_blob_lines_decode_like_worktree_lines(tmp_path):
+    # An accented letter, a curly quote and a byte that is not valid UTF-8.
+    (tmp_path / "a.py").write_bytes(b"# caf\xc3\xa9 \xe2\x80\x9d \xff\n")
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+           "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "a.py"], ["commit", "-qm", "a"]):
+        subprocess.run(git + args, check=True)
+    at_commit = bt._blob_lines_at(tmp_path, "a.py", "HEAD")
+    assert at_commit == bt._worktree_lines(tmp_path, "a.py")
