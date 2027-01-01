@@ -66,6 +66,34 @@ def test_help_lists_every_install_platform():
         )
 
 
+def test_help_lists_agents_install_aliases():
+    r = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"--help should exit 0: {r.stderr}"
+    assert "  agents install" in r.stdout
+    assert "  skills install" in r.stdout
+
+
+def test_section_help_documents_the_supported_path_separator():
+    top_level = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    section = subprocess.run(
+        [PYTHON, "-m", "graphify", "section", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert top_level.returncode == 0
+    assert section.returncode == 0
+    assert '"docs/api.md::X"' in top_level.stdout
+    assert '"path/file.md::<heading>"' in section.stdout
+
+
 def test_help_places_clones_own_options_after_clone_not_merge_graphs():
     """#2636: `clone`'s own `--branch`/`--out` lines were appended after the
     `merge-graphs` block instead of directly after `clone`, so the listing

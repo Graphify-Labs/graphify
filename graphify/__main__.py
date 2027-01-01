@@ -876,6 +876,8 @@ def _run_cli() -> None:
         # hand-maintaining it (amp, copilot, antigravity-windows had been missed, #4655).
         _platform_values = "|".join([*_PLATFORM_CONFIG, "gemini", "cursor"])
         print(f"  install [--platform P]  copy skill to platform config dir ({_platform_values})")
+        print("  agents install          install the generic Agent Skills integration")
+        print("  skills install          alias for agents install")
         print("  uninstall               remove graphify from all detected platforms in one shot")
         print("    --purge                 also delete graphify-out/ directory")
         print("  path \"A\" \"B\"            shortest path between two nodes in graph.json")
@@ -887,7 +889,7 @@ def _run_cli() -> None:
         print("    --all                   list every connection (default: the 20 most connected)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  section \"X\"             print the text of a Markdown section (heading and subsections)")
-        print("                            \"docs/api.md#X\" picks X in one file when several share it")
+        print("                            \"docs/api.md::X\" picks X in one file when several share it")
         print("    --max-chars N           cap on printed characters (default 8000)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  diagnose multigraph     report same-endpoint edge collapse risk in graph.json")
