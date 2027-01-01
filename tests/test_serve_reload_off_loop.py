@@ -85,6 +85,35 @@ def _concurrent(server, reqs):
     return anyio.run(main)
 
 
+def test_default_symlink_retarget_keeps_only_current_graph_pinned(tmp_path, monkeypatch):
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text(json.dumps(GRAPH))
+    second.write_text(json.dumps({**GRAPH, "nodes": GRAPH["nodes"] * 2 + [{"id": "b"}]}))
+    link = tmp_path / "graph.json"
+    try:
+        link.symlink_to(first)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    caches = []
+    original_cache = serve_mod._GraphContextCache
+
+    def make_cache(size):
+        cache = original_cache(size)
+        caches.append(cache)
+        return cache
+
+    monkeypatch.setattr(serve_mod, "_GraphContextCache", make_cache)
+    server = serve_mod._build_server(str(link))
+    assert "Nodes: 1" in anyio.run(_send, server, *_read_params("graphify://stats"))
+    link.unlink()
+    link.symlink_to(second)
+    assert "Nodes: 2" in anyio.run(_send, server, *_read_params("graphify://stats"))
+    assert list(caches[0]._pinned) == [str(second.resolve())]
+    assert not caches[0]._entries
+
+
 def test_concurrent_tool_calls_served_from_current_graph_during_reload(tmp_path, monkeypatch):
     times = _concurrent(_server(tmp_path, monkeypatch), [_call_params() for _ in range(3)])
     assert times[0] >= DELAY  # the call that triggered the reload pays for it
