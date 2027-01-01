@@ -12614,6 +12614,10 @@ def _extract_generic(
                 c.type == "extension" for c in node.children
             ):
                 swift_extensions.append({"nid": class_nid, "label": class_name})
+            elif config.ts_module == "tree_sitter_swift":
+                # Tells a declared type from an extension, also in the saved graph:
+                # an incremental run sees unchanged files only through that.
+                next(n for n in nodes if n["id"] == class_nid)["_swift_type"] = True
 
             # Python-specific: inheritance
             if config.ts_module == "tree_sitter_python":
