@@ -26,6 +26,8 @@ from graphify.prs import (
     fetch_prs,
     attach_graph_impact,
     cmd_prs,
+    _resolve_triage_backend,
+    triage_with_opus,
 )
 
 
@@ -864,3 +866,72 @@ class TestGhCwdOutsideRepo:
 
         with patch("graphify.prs._gh", return_value=[]):
             assert _detect_default_branch("owner/unexpected-shape") == "main"
+
+
+@pytest.mark.parametrize("setting", ["none", " OFF ", "disable", "disabled"])
+def test_triage_disable_overrides_keys_and_triage_setting(monkeypatch, capsys, setting):
+    monkeypatch.setenv("GRAPHIFY_BACKEND", setting)
+    monkeypatch.setenv("GRAPHIFY_TRIAGE_BACKEND", "claude-cli")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+    with patch("subprocess.run") as run, patch("graphify.llm._get_backend_api_key") as key:
+        triage_with_opus([make_pr()], "v8")
+    key.assert_not_called()
+    run.assert_not_called()
+    assert "GRAPHIFY_BACKEND" in capsys.readouterr().err
+
+
+def test_triage_uses_shared_backend_selection(monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_BACKEND", raising=False)
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with patch("shutil.which", return_value="/bin/claude"):
+        assert _resolve_triage_backend() is None
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient")
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient")
+    assert _resolve_triage_backend() == ("gemini", "gemini-3-flash-preview")
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "ollama")
+    monkeypatch.setenv("GRAPHIFY_TRIAGE_MODEL", "local-model")
+    assert _resolve_triage_backend() == ("ollama", "local-model")
+    monkeypatch.setenv("GRAPHIFY_TRIAGE_BACKEND", "openai")
+    assert _resolve_triage_backend() == ("openai", "local-model")
+
+
+def test_triage_rejects_unsupported_backend_without_fallback(monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "unknown")
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+    with pytest.raises(ValueError, match="Unsupported triage backend"):
+        _resolve_triage_backend()
+
+
+def test_triage_routes_other_registered_backends(monkeypatch, capsys):
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "deepseek")
+    monkeypatch.setenv("GRAPHIFY_TRIAGE_MODEL", "selected")
+    with patch("graphify.llm._call_llm", return_value="ranked") as call:
+        triage_with_opus([make_pr()], "v8")
+    assert call.call_args.kwargs == {"backend": "deepseek", "model": "selected", "max_tokens": 1024}
+    assert "ranked" in capsys.readouterr().out
+
+
+def test_triage_validates_explicit_ollama_endpoint(monkeypatch, capsys):
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://169.254.169.254/v1")
+    with patch.dict("sys.modules", {"openai": MagicMock()}) as modules:
+        triage_with_opus([make_pr()], "v8")
+        modules["openai"].OpenAI.assert_not_called()
+    assert "link-local/metadata" in capsys.readouterr().err
+
+
+def test_triage_does_not_send_prompt_with_missing_cloud_key(monkeypatch, capsys):
+    monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "openai")
+    with patch.dict("sys.modules", {"openai": MagicMock()}) as modules:
+        triage_with_opus([make_pr()], "v8")
+        modules["openai"].OpenAI.assert_not_called()
+    assert "Missing API key" in capsys.readouterr().err
