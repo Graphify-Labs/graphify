@@ -6824,3 +6824,83 @@ def test_julia_qualified_functor_uses_type_not_variable(tmp_path):
     call_nodes = [n for n in r["nodes"] if n["id"].endswith("_call")]
     # Module-qualified receiver types resolve to the bare type, never the variable.
     assert [n["label"] for n in call_nodes] == ["(Box)()"]
+
+
+# ── Mojo ──────────────────────────────────────────────────────────────────────
+from graphify.extract import extract_mojo
+
+_needs_mojo = pytest.mark.skipif(
+    _ilu.find_spec("tree_sitter_mojo") is None,
+    reason="tree-sitter-mojo not installed",
+)
+
+
+def _mojo_labels(r):
+    return {n["label"] for n in r["nodes"]}
+
+
+def _mojo_calls(r):
+    by_id = {n["id"]: n["label"] for n in r["nodes"]}
+    return {(by_id.get(e["source"]), by_id.get(e["target"]))
+            for e in r["edges"] if e["relation"] == "calls"}
+
+
+@_needs_mojo
+def test_mojo_struct_trait_and_methods_extracted(tmp_path):
+    f = tmp_path / "shapes.mojo"
+    f.write_text(
+        "struct Point(Copyable, Movable):\n"
+        "    var x: Int\n"
+        "    def dist_sq(self) -> Int:\n"
+        "        return self.x * self.x\n"
+        "\n"
+        "trait Drawable:\n"
+        "    def draw(self): ...\n"
+    )
+    r = extract_mojo(f)
+    assert "error" not in r
+    labels = _mojo_labels(r)
+    assert "Point" in labels
+    assert "Drawable" in labels
+    assert ".dist_sq()" in labels
+    assert ".draw()" in labels
+
+
+@_needs_mojo
+def test_mojo_calls_and_imports_extracted(tmp_path):
+    f = tmp_path / "main.mojo"
+    f.write_text(
+        "from collections import List\n"
+        "\n"
+        "def helper() -> Int:\n"
+        "    return 1\n"
+        "\n"
+        "def main():\n"
+        "    _ = helper()\n"
+    )
+    r = extract_mojo(f)
+    assert "error" not in r
+    assert ("main()", "helper()") in _mojo_calls(r)
+    assert any(e["relation"] == "imports_from" for e in r["edges"])
+
+
+def test_mojo_fallback_without_grammar_still_extracts_defs(tmp_path, monkeypatch):
+    # The Python-grammar fallback is best-effort: `def` functions and their
+    # calls must survive even when tree-sitter-mojo is not installed.
+    # sys.modules[name] = None makes `import name` raise ImportError.
+    import sys
+
+    import graphify.extractors.mojo as mojo_mod
+
+    f = tmp_path / "fallback.mojo"
+    f.write_text(
+        "def helper() -> Int:\n"
+        "    return 1\n"
+        "\n"
+        "def main():\n"
+        "    _ = helper()\n"
+    )
+    monkeypatch.setitem(sys.modules, "tree_sitter_mojo", None)
+    r = mojo_mod.extract_mojo(f)
+    assert "error" not in r
+    assert ("main()", "helper()") in _mojo_calls(r)

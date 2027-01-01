@@ -617,7 +617,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".liquid": "liquid",
     ".r": "r", ".sol": "solidity",
     ".erl": "erlang", ".hrl": "erlang", ".escript": "erlang",
-    ".zig": "zig", ".ex": "elixir", ".exs": "elixir", ".jl": "julia",
+    ".zig": "zig", ".mojo": "mojo", ".ex": "elixir", ".exs": "elixir", ".jl": "julia",
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
