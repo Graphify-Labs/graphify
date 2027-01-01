@@ -70,6 +70,22 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras --frozen
 
+      - name: Compare installed graphify-mcp catalogs across SDK majors
+        if: matrix.python-version == '3.12'
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP"
+          wheel=(dist/*.whl)
+          echo '{"directed":false,"multigraph":false,"graph":{},"nodes":[{"id":"a","label":"a"}],"links":[]}' > graph.json
+          for major in 1 2; do
+            uv venv "sdk$major"
+            uv pip install --python "sdk$major/bin/python" "${wheel[0]}[mcp]" "mcp==$major.*"
+            uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 30 --output "sdk$major.json" \
+              --stdio -- "sdk$major/bin/graphify-mcp" --graph graph.json
+          done
+          jq -e '[.normalized_events[].payload.tools[]?.name] | index("query_graph") != null' sdk1.json
+          uvx --python 3.12 mcp-statecheck@0.2.0 compare sdk1.json sdk2.json
+
       - name: Run tests
         # The suite is disk-IO-bound (per-test tmp_path churn + atomic cache
         # writes), not CPU-bound, so two levers compound: run tmp on tmpfs
