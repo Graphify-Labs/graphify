@@ -165,9 +165,15 @@ def _parse_apm(text: str) -> dict | None:
     data = yaml.safe_load(text)
     if not isinstance(data, dict):
         return None
+    name = data.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    version = data.get("version")
+    if not isinstance(version, str):
+        version = None
     return {
-        "name": data.get("name"),
-        "version": data.get("version"),
+        "name": name,
+        "version": version,
         "deps": _coerce_deps(data.get("dependencies")),
     }
 
@@ -217,14 +223,17 @@ def _parse_pyproject(text: str) -> dict | None:
     proj = data.get("project", {}) if isinstance(data.get("project"), dict) else {}
     poetry = (data.get("tool", {}) or {}).get("poetry", {}) if isinstance(data.get("tool"), dict) else {}
     name = proj.get("name") or (poetry.get("name") if isinstance(poetry, dict) else None)
-    if not name:
+    if not isinstance(name, str) or not name:
         return None
     deps: list[str] = [_pep508_name(s) for s in (proj.get("dependencies") or []) if isinstance(s, str)]
     if isinstance(poetry, dict):
         for dep in (poetry.get("dependencies") or {}):
             if str(dep).lower() != "python":
                 deps.append(str(dep))
-    return {"name": name, "version": proj.get("version") or (poetry.get("version") if isinstance(poetry, dict) else None), "deps": deps}
+    version = proj.get("version") or (poetry.get("version") if isinstance(poetry, dict) else None)
+    if not isinstance(version, str):
+        version = None
+    return {"name": name, "version": version, "deps": deps}
 
 
 def _parse_cargo(text: str) -> dict | None:
