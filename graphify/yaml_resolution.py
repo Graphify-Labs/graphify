@@ -79,6 +79,21 @@ def resolve_yaml_value_refs(
             by_script_name.setdefault(e.get("source"), {}).setdefault(
                 label.get(e.get("target"), ""), e.get("target"))
 
+    # A workflow's bash steps are also parsed as bash, which links the workflow
+    # to the script it runs (#5603). One link per script is enough, so a file
+    # reference is dropped when that link exists. Steps in other shells, and
+    # commands bash does not link, have no such link and keep theirs.
+    holders = {
+        file_nid.get(_norm(str(rc["source_file"]), root)) for rc in calls
+        if rc.get("source_file") and rc.get("ref_kind") == "file"
+    } - {None}
+    run_edges = [e for e in all_edges
+                 if e.get("relation") in ("calls", "invokes") and e.get("source") in holders]
+    targets = {e.get("target") for e in run_edges}
+    file_of = {n["id"]: _norm(str(n["source_file"]), root) for n in all_nodes
+               if targets and n.get("id") in targets and n.get("source_file")}
+    already_run = {(e["source"], file_nid.get(file_of.get(e.get("target"), ""))) for e in run_edges}
+
     seen = {(e.get("source"), e.get("target"), e.get("relation")) for e in all_edges}
     for rc in calls:
         caller, holder_file = rc.get("caller_nid"), rc.get("source_file")
@@ -94,6 +109,8 @@ def resolve_yaml_value_refs(
             target = by_script_name.get(scripts, {}).get(str(rc.get("callee") or "")) if scripts else None
         else:
             target = target_file
+            if (file_nid.get(_norm(str(holder_file), root)), target) in already_run:
+                continue
         if not target or target == caller or (caller, target, "references") in seen:
             continue
         seen.add((caller, target, "references"))

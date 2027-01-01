@@ -69,6 +69,14 @@ def test_defaults_working_directory_is_inherited(tmp_path, level):
 def test_workflow_run_links_script_file(tmp_path, cmd):
     root = _repo(tmp_path, {"scripts/check.sh": "echo ok\n",
                             ".github/workflows/c.yml": WF.format(cmd=cmd)})
+    # The bash pass over `run:` steps (#5603) already links this; expect one link, not two.
+    assert _refs(tmp_path, root) == {("c.yml", "check.sh script")}
+
+
+def test_non_bash_step_links_script_file(tmp_path):
+    # A pwsh step is not parsed as bash, so the value reference is its only link.
+    wf = WF.format(cmd="./scripts/check.sh") + "        shell: pwsh\n"
+    root = _repo(tmp_path, {"scripts/check.sh": "echo ok\n", ".github/workflows/c.yml": wf})
     assert _refs(tmp_path, root) == {("c.yml", "check.sh")}
 
 
