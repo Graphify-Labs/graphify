@@ -676,7 +676,8 @@ def test_callers_rg_scans_the_whole_language_family(
     "static::target(1);",                               # PHP late static binding
     "fn.target(1);",                                    # JS variable named fn
     "fn -> target(1) end,",                             # Elixir anonymous function
-    "function target(n) { return n ? target(n - 1) : 0; }",
+    "function target(n) { return n ? target(n - 1) : 0; }",  # calls itself
+    "@Foo(target(1)) public void one() {",              # inside annotation arguments
 ])
 def test_a_line_that_calls_the_symbol_is_not_its_definition(line):
     assert not terse._is_definition_line(line, "target")
@@ -700,9 +701,42 @@ def test_a_line_that_calls_the_symbol_is_not_its_definition(line):
     "public static async Task<(int id, string name)> target(int n)",
     "private fun List<(Int) -> Boolean>.target(n: Int) {",
     "static void Tools::target(int n) {",
+    "public @Size(max = f(10)) String target(int n) {",  # nested parentheses
+    "@Foo(bar(1)) public void target(int n) {",
+    "@Foo(a = @Bar(b(1)), c = 2) @Override public void target(int n) {",
 ])
 def test_a_definition_line_is_still_recognised(line):
     assert terse._is_definition_line(line, "target")
+
+
+@pytest.mark.parametrize("ext, line", [
+    (".js", "function one() { // target(1)"),
+    (".js", "function target(n) { // not target(n, 1)"),
+    (".js", 'function one(u = "http://x") { // target(1)'),
+    (".rs", "fn one<'a>(x: &'a str) { // target(1)"),
+    (".py", "def one(x):  # target(1)"),
+    (".rb", "def one(x) # target(1)"),
+    (".php", "function one() { # target(1)"),
+    (".php", "function one() { // target(1)"),
+])
+def test_a_comment_on_a_definition_line_is_not_a_call(ext, line):
+    assert terse._is_definition_line(line, "target", ext)
+
+
+@pytest.mark.parametrize("ext, line", [
+    (".js", "function one() { return target(1); } // target"),
+    (".js", 'function one() { return get(" // ", target(1)); }'),
+    (".js", "function one(s) { return s.replace(/\\//g, target(1)); }"),
+    (".js", "function one() { return `a // ${target(1)}`; }"),
+    (".js", "function one(s) { return s.replace(/'/g, ' // ') + target(1); }"),
+    (".py", "def one(n): return n // target(2)"),       # a division
+    (".py", "def one(n): return ' # ' + target(n)"),
+    (".rb", 'def one(n) = "a #{target(n)}"'),
+    (".ex", "def one(n), do: 1..n//target(2)"),
+    (".php", "private static function one(#[Foo] $n = target(1)) {"),
+])
+def test_what_only_looks_like_a_comment_does_not_hide_a_call(ext, line):
+    assert not terse._is_definition_line(line, "target", ext)
 
 
 def test_a_long_minified_line_is_not_copied_for_every_call():
@@ -737,6 +771,26 @@ def test_callers_reports_a_missed_call_on_a_line_opening_with_a_definition_keywo
     assert "b.js:1  function one()" in text
     assert "b.js:4  default: return target(2);" in text
     assert "c.js" not in text       # another definition of the same name, not a call
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+def test_callers_reads_comments_in_the_language_of_the_symbol(tmp_path):
+    (tmp_path / "a.py").write_text("def target(n):\n    return n\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text(
+        "def one(n):  # like target(1)\n    return n\n"
+        "def two(n): return n // target(2)\n",
+        encoding="utf-8",
+    )
+    graph = terse.TerseGraph({"nodes": [
+        {"id": "a_target", "label": "target()", "source_file": "a.py", "source_location": "L1"},
+    ], "links": []}, tmp_path)
+    out = io.StringIO()
+
+    assert terse.cmd_callers(graph, "target", 1, out, io.StringIO()) == terse.EXIT_OK
+
+    text = out.getvalue()
+    assert "rg found 1 call line(s)" in text
+    assert "b.py:3  def two(n)" in text
 
 
 def test_ext_to_glob_families_are_symmetric():
