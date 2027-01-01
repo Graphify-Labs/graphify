@@ -11837,8 +11837,13 @@ def _resolve_go_member_calls(
             opaque_above = opaque_above or not all(declared_go_type(nid) for nid in level)
         return []
 
+    # Direct calls contribute every distinct line to the builder's also_seen.
+    # Method values still yield to a direct call anywhere in the same caller.
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
-    # One edge survives per pair, so direct calls must take priority over method values.
+    call_sites = {
+        (e.get("source"), e.get("target"), e.get("source_file"), e.get("source_location"))
+        for e in all_edges if e.get("relation") == "calls"
+    }
     for rc in sorted(raw, key=lambda call: bool(call.get("indirect"))):
         receiver, callee, caller = rc["member_receiver"], rc["callee"], rc["caller_nid"]
         caller_package = package_path_by_file.get(rc.get("source_file", ""))
@@ -11918,10 +11923,18 @@ def _resolve_go_member_calls(
         if len(targets) != 1:
             continue
         target = targets[0]
-        if target == caller or (caller, target) in existing_pairs:
+        if target == caller:
             continue
-        existing_pairs.add((caller, target))
         indirect = bool(rc.get("indirect"))
+        if indirect:
+            if (caller, target) in existing_pairs:
+                continue
+        else:
+            site = (caller, target, rc.get("source_file", ""), rc.get("source_location"))
+            if site in call_sites:
+                continue
+            call_sites.add(site)
+        existing_pairs.add((caller, target))
         all_edges.append({
             "source": caller,
             "target": target,
