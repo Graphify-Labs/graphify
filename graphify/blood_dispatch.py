@@ -26,9 +26,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .rcfile import effective_suffix
+
 
 def _is_blood_file(source_file: object) -> bool:
-    return bool(source_file) and str(source_file).endswith(".blood")
+    return bool(source_file) and effective_suffix(str(source_file)) == ".blood"
 
 
 def resolve_blood_dispatch_calls(
