@@ -651,3 +651,83 @@ def _posix_skill_layout(monkeypatch):
     """hermes installs to a different directory on Windows; these tests
     assert the POSIX layout, so pin it."""
     monkeypatch.setattr("platform.system", lambda: "Linux")
+
+
+# --- #5972: Windows staging folder must not be owner-only (CPython 3.13 0o700 ACL) ---
+
+from graphify import install  # noqa: E402
+
+
+def _skill(tmp_path: Path) -> tuple[Path, Path]:
+    skill_dir = tmp_path / "skills" / "graphify"
+    skill_dir.mkdir(parents=True)
+    skill_dst = skill_dir / "SKILL.md"
+    skill_dst.write_text("skill\n", encoding="utf-8")
+    refs_src = tmp_path / "pkg" / "references"
+    refs_src.mkdir(parents=True)
+    (refs_src / "a.md").write_text("a\n", encoding="utf-8")
+    return skill_dir, refs_src
+
+
+@pytest.fixture
+def mkdir_modes(monkeypatch, tmp_path):
+    """Record (name, mode) for every os.mkdir under tmp_path/skills."""
+    seen: list[tuple[str, int]] = []
+    real = os.mkdir
+
+    def spy(path, mode=0o777, *a, **k):
+        if str(tmp_path / "skills") in os.fspath(path):
+            seen.append((Path(path).name, mode))
+        return real(path, mode, *a, **k)
+
+    monkeypatch.setattr(os, "mkdir", spy)
+    return seen
+
+
+def _as_windows(monkeypatch, on: bool):
+    monkeypatch.setattr(install, "_ON_WINDOWS", on, raising=False)
+
+
+def test_windows_staging_dir_is_not_created_owner_only(tmp_path, monkeypatch, mkdir_modes):
+    """0o700 makes CPython 3.13+ on Windows write a protected owner-only DACL (CVE-2024-4030)."""
+    _as_windows(monkeypatch, True)
+    skill_dir, refs_src = _skill(tmp_path)
+    install._install_skill_references(skill_dir / "SKILL.md", refs_src)
+    staging = [(n, m) for n, m in mkdir_modes if n.startswith(".references.")]
+    assert staging, mkdir_modes
+    assert all(m != 0o700 for _, m in staging), staging
+
+
+def test_windows_install_still_lands_references_and_cleans_up(tmp_path, monkeypatch):
+    _as_windows(monkeypatch, True)
+    skill_dir, refs_src = _skill(tmp_path)
+    install._install_skill_references(skill_dir / "SKILL.md", refs_src)
+    assert (skill_dir / "references" / "a.md").read_text(encoding="utf-8") == "a\n"
+    assert not list(skill_dir.glob(".references.*.tmp"))
+
+
+def test_windows_staging_skips_a_precreated_name(tmp_path, monkeypatch):
+    """An existing entry at the chosen name is never reused or followed."""
+    _as_windows(monkeypatch, True)
+    skill_dir, refs_src = _skill(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tokens = iter(["taken", "fresh"])
+    monkeypatch.setattr(install.secrets, "token_hex", lambda n=8: next(tokens), raising=False)
+    try:
+        (skill_dir / ".references.taken.tmp").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation not permitted: {exc}")
+    install._install_skill_references(skill_dir / "SKILL.md", refs_src)
+    assert (skill_dir / "references" / "a.md").is_file()
+    assert list(outside.iterdir()) == []
+    assert (skill_dir / ".references.taken.tmp").is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits only")
+def test_posix_staging_dir_stays_owner_only(tmp_path, monkeypatch, mkdir_modes):
+    _as_windows(monkeypatch, False)
+    skill_dir, refs_src = _skill(tmp_path)
+    install._install_skill_references(skill_dir / "SKILL.md", refs_src)
+    staging = [(n, m) for n, m in mkdir_modes if n.startswith(".references.")]
+    assert staging and all(m == 0o700 for _, m in staging), staging
