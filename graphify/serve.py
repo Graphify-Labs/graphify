@@ -1,5 +1,6 @@
 # MCP stdio server - exposes graph query tools to Claude and other agents
 from __future__ import annotations
+import itertools
 import json
 import math
 import os
@@ -3099,9 +3100,10 @@ def _path_confidence_key(hop_datas: list[list[dict]]):
 
 
 def _path_hub_penalty(G: nx.Graph, path_nodes: list[str]) -> int:
-    """Count of intermediate hops this path passes through a sourceless hub
-    node (#5153): a node with no `source_file`, almost always a stdlib/
-    third-party import stub that hundreds of unrelated files import. Such a
+    """Count of intermediate hops this path passes through a hub node
+    (`_is_path_hub`): a sourceless stdlib/third-party import stub (#5153) or
+    an out-of-corpus `ref_` package node, which hundreds of unrelated files
+    import. Such a
     node carries no semantic claim about how the two endpoints relate, so a
     route through it is a true shortest path but not a meaningful one — the
     weakest-hop tiebreak alone cannot tell it apart from a route of plain
@@ -3109,11 +3111,70 @@ def _path_hub_penalty(G: nx.Graph, path_nodes: list[str]) -> int:
     identical EXTRACTED confidence on every hop. Endpoints are never counted:
     the caller explicitly asked about them, hub-ness or not.
     """
-    penalty = 0
-    for nid in path_nodes[1:-1]:
-        if not G.nodes[nid].get("source_file"):
-            penalty += 1
-    return penalty
+    return len(_path_hub_hops(G, path_nodes))
+
+
+def _is_path_hub(G: nx.Graph, nid: str) -> bool:
+    """True for a node a path should not lean on as an intermediate hop.
+
+    Two shapes, both third-party references rather than corpus code:
+
+    - a sourceless node (#5153): an import stub minted for a module that is
+      not in the corpus (`json`, `os`, ...);
+    - an out-of-corpus reference node: the `ref_` namespace (the J-4
+      convention in `extractors/json_config.py` and
+      `extractors/resolution.py::_resolve_js_import_target`) with
+      ``file_type == "concept"``. A JS/TS package import resolves to the
+      `ref_<package>` node that the package.json dependency entry declares, so
+      that node carries ``source_file="package.json"`` and slipped past the
+      sourceless check: on a NestJS monorepo, `@nestjs/common` (degree 506)
+      "connected" two services that share only the framework import, while an
+      equal-length route through the service they both use existed.
+
+    A local file never matches the second shape: file and symbol nodes are
+    ``file_type == "code"`` (or document/paper/image), never ``concept``.
+    """
+    data = G.nodes[nid]
+    if not data.get("source_file"):
+        return True
+    return isinstance(nid, str) and nid.startswith("ref_") and data.get("file_type") == "concept"
+
+
+def _path_hub_hops(G: nx.Graph, path_nodes: list[str]) -> list[str]:
+    """The intermediate nodes of `path_nodes` that are hubs (`_is_path_hub`).
+    Endpoints are never included: the caller asked about them explicitly."""
+    return [nid for nid in path_nodes[1:-1] if _is_path_hub(G, nid)]
+
+
+def _path_hub_note(G: nx.Graph, path_nodes: list[str]) -> str:
+    """One line warning that the reported path leans on a third-party hub.
+
+    `_weakest_shortest_path` already prefers a route that avoids hubs among the
+    equal-length ones, and looks past its enumeration cap for one, so a hub left
+    in the chosen path means every equal-length route goes through a hub (not
+    always the same one). The path is still a true shortest path, but it may say
+    nothing about how the endpoints relate; say so instead of presenting it as
+    a finding. Empty when the path uses no hub.
+    """
+    hubs = _path_hub_hops(G, path_nodes)
+    if not hubs:
+        return ""
+    names = ", ".join(
+        sanitize_label(str(G.nodes[n].get("label") or n)) for n in hubs
+    )
+    return (
+        f"Note: this path goes through {names}, an external module or package "
+        "that many files import, and every equal-length route goes through one. "
+        "It may not reflect a real relationship between the two endpoints."
+    )
+
+
+def _bounded_shortest_paths(search_graph: nx.Graph, src_nid: str, tgt_nid: str) -> tuple[list[list[str]], bool]:
+    """Up to `_MAX_SHORTEST_PATHS` shortest paths, and whether more were left out."""
+    paths = list(itertools.islice(
+        nx.all_shortest_paths(search_graph, src_nid, tgt_nid), _MAX_SHORTEST_PATHS + 1
+    ))
+    return paths[:_MAX_SHORTEST_PATHS], len(paths) > _MAX_SHORTEST_PATHS
 
 
 def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tgt_nid: str):
@@ -3126,23 +3187,31 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     first, since it is "shortest" by accident of degree rather than by
     carrying any claim about the two endpoints (#5153); the weakest-hop rule
     then still breaks any further tie among the remaining, equally
-    hub-free routes. Enumeration is bounded by `_MAX_SHORTEST_PATHS`. Raises
+    hub-free routes. Enumeration is bounded by `_MAX_SHORTEST_PATHS`; when that
+    bound leaves only routes through a hub, the search runs once more without
+    hubs, so a hub-free route past the bound is not missed. Raises
     `nx.NetworkXNoPath` / `nx.NodeNotFound` exactly like `nx.shortest_path`,
     so callers keep their existing error handling. Returns `(path_nodes,
     n_routes, capped)`.
     """
-    paths: list[list[str]] = []
-    for p in nx.all_shortest_paths(search_graph, src_nid, tgt_nid):
-        paths.append(p)
-        if len(paths) > _MAX_SHORTEST_PATHS:
-            break
-    capped = len(paths) > _MAX_SHORTEST_PATHS
-    if capped:
-        paths = paths[:_MAX_SHORTEST_PATHS]
-    chosen = min(
-        paths,
-        key=lambda p: (_path_hub_penalty(G, p), _path_confidence_key(_path_hop_datas(G, p))),
-    )
+    def _weakest(candidates: list[list[str]]) -> list[str]:
+        return min(
+            candidates,
+            key=lambda p: (_path_hub_penalty(G, p), _path_confidence_key(_path_hop_datas(G, p))),
+        )
+
+    paths, capped = _bounded_shortest_paths(search_graph, src_nid, tgt_nid)
+    chosen = _weakest(paths)
+    if capped and _path_hub_penalty(G, chosen):
+        without_hubs = nx.subgraph_view(
+            search_graph, filter_node=lambda n: n in (src_nid, tgt_nid) or not _is_path_hub(G, n)
+        )
+        try:
+            hub_free, _ = _bounded_shortest_paths(without_hubs, src_nid, tgt_nid)
+        except nx.NetworkXNoPath:
+            hub_free = []
+        if hub_free and len(hub_free[0]) == len(chosen):
+            chosen = _weakest(hub_free)
     return chosen, len(paths), capped
 
 
@@ -3277,9 +3346,11 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         # Several routes tie on length; the confidence shown is the weakest of
         # them (#4881), so it never overstates how sure the connection is.
         summary += f" (weakest of {'256+' if routes_capped else n_routes} equal-length routes)"
+    hub_note = _path_hub_note(G, path_nodes)
     return (
         prefix + f"Shortest path ({hops} hops):\n  " + " ".join(segments)
         + (f"\n{summary}" if summary else "")
+        + (f"\n{hub_note}" if hub_note else "")
     )
 
 
