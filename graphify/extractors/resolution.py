@@ -1255,6 +1255,22 @@ def _retarget_imports_to_context_file_nodes(
             edge["target"] = next(iter(ids))
 
 
+def _node_is_file_level(node: dict) -> bool:
+    """Whether *node* is a file-level record: its label is its own path's basename.
+
+    A file node's id is the module's own id, so a same-id symbol stub is a
+    different entity, not a duplicate of it (#6500).
+    """
+    source = node.get("source_file")
+    if not source:
+        return False
+    label = str(node.get("label") or "")
+    if not label:
+        return False
+    posix = str(source).replace("\\", "/")
+    return label == posix.rsplit("/", 1)[-1] or ("/" in label and posix.endswith("/" + label))
+
+
 def _disambiguate_colliding_node_ids(
     nodes: list[dict],
     edges: list[dict],
@@ -1303,12 +1319,114 @@ def _disambiguate_colliding_node_ids(
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
     taken_stub_ids = frozenset(context_stub_ids or ())
+
+    # Labels this batch actually defines. A stub can only be bound to its definition
+    # when the definition is here: on an incremental run the file it lives in is often
+    # outside the batch, so renaming the file node instead would leave the stub with no
+    # rewirable target and downgrade every edge that names it (#6500).
+    # Only definitions this batch extracted count: a persisted (context) node carries
+    # the markers the rewire needs inconsistently, and renaming the file node when the
+    # definition sits outside the batch leaves the stub with nothing to bind to.
+    # `nodes` IS this batch, so every definition in it counts. Excluding the ones
+    # whose id also appears in the persisted context would drop exactly the case
+    # this pass has to bind: on an incremental run a re-extracted definition
+    # normally keeps its id from the previous graph, so its id is in the context
+    # too, and the file node would be renamed again (#6500 review).
+    defined_labels = {
+        _make_id(str(node.get("label") or ""))
+        for node in nodes
+        if node.get("source_file") and not _node_is_file_level(node)
+        and node.get("label")
+    }
+    # Every label the graph knows a definition for: the batch plus the persisted
+    # context. Used only to tell "the definition is outside this batch" (leave the
+    # file node alone) from "the name is defined nowhere" (#6500 follow-up).
+    all_definition_labels = defined_labels | {
+        _make_id(str(node.get("label") or ""))
+        for node in (context_nodes or ())
+        if isinstance(node, dict) and node.get("source_file")
+        and not _node_is_file_level(node) and node.get("label")
+    }
+
+    # File-node ids the persisted graph already holds. A lone stub that shares one
+    # of them must be salted: leaving it on that id attaches its references to the
+    # file node, which is what a full build never does (#6500 family, incremental).
+    _context_file_ids = {
+        node.get("id")
+        for node in (context_nodes or ())
+        if isinstance(node, dict) and node.get("id") and _node_is_file_level(node)
+    }
+
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
+            if (old_id in _context_file_ids
+                    and all(not n.get("source_file") for n in group)):
+                for position, node in enumerate(group):
+                    stub_id = _make_id(old_id, "stub", str(position + 1))
+                    node["id"] = stub_id
+                    for edge in edges:
+                        if edge.get("target") != old_id:
+                            continue
+                        if edge.get("relation") in ("imports", "imports_from", "re_exports"):
+                            continue
+                        edge["target"] = stub_id
+                    for raw_call in raw_calls:
+                        if raw_call.get("callee_id") == old_id:
+                            raw_call["callee_id"] = stub_id
+                continue
             # Alone in this batch, but a file outside it holds the same stub.
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
+        # A file node keeps its canonical id (#6500). When the other holder of that
+        # id is a sourceless stub — an annotation naming an imported class whose
+        # name normalizes to the module stem, `MinHash` in `minhash.py` — salting
+        # the FILE node renames the file itself (`minhash` -> `minhash_py_minhash`)
+        # and moves its contains/imports_from anchor. Salt the stub instead and
+        # move the edges that name it, so the unique-stub rewire can still bind it
+        # to the definition it labels.
+        file_holders = [node for node in group if _node_is_file_level(node)]
+        if len(file_holders) == 1 and all(
+            node is file_holders[0] or not node.get("source_file") for node in group
+        ) and all(
+            # Either the stub's label is defined in this batch, so the unique-stub
+            # rewire can bind it, or it is defined nowhere in it, so nothing can
+            # bind either way and keeping the file node canonical still loses no
+            # reference: the stub keeps its own salted id and its edges follow it.
+            _make_id(str(node.get("label") or "")) in defined_labels
+            or _make_id(str(node.get("label") or "")) not in all_definition_labels
+            for node in group if not node.get("source_file")
+        ) and not any(
+            edge.get("target") == old_id
+            and edge.get("relation") in ("inherits", "implements", "extends")
+            for edge in edges
+        ):
+            keeper = file_holders[0]
+            keeper_source = str(keeper.get("source_file") or "")
+            # Position, not just the old id: two or more sourceless stubs in one group
+            # would otherwise share the single salted id and collide again.
+            for position, node in enumerate(n for n in group if n is not keeper):
+                stub_id = _make_id(old_id, "stub", str(position + 1))
+                node["id"] = stub_id
+                for edge in edges:
+                    if edge.get("target") != old_id:
+                        continue
+                    if str(edge.get("source_file") or "") == keeper_source:
+                        continue
+                    # An import edge names the module, which IS the file node: keep
+                    # it on the canonical id. Only symbol references move to the stub.
+                    if edge.get("relation") in ("imports", "imports_from", "re_exports"):
+                        continue
+                    edge["target"] = stub_id
+                for raw_call in raw_calls:
+                    if raw_call.get("callee_id") == old_id:
+                        raw_call["callee_id"] = stub_id
+            # The group IS ambiguous: two nodes shared this id. Leaving it out of
+            # `ambiguous_ids` would make the tail treat it as an unambiguous alias and
+            # rewrite every edge that names the id onto the salted stub, which is how
+            # the file node lost its own contains/imports edges (#6504).
+            ambiguous_ids.add(old_id)
+            continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
         # ``_make_id(source_key, old_id)`` — source_key is the raw repo-relative
