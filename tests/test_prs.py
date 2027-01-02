@@ -864,3 +864,47 @@ class TestGhCwdOutsideRepo:
 
         with patch("graphify.prs._gh", return_value=[]):
             assert _detect_default_branch("owner/unexpected-shape") == "main"
+
+
+class TestRepoAndBaseValidation:
+    """Prevent gh flag injection and non-string repo/base values."""
+
+    def test_validate_repo_accepts_valid_slugs_and_empty(self):
+        from graphify.prs import validate_repo
+
+        assert validate_repo(None) == (None, None)
+        assert validate_repo("") == (None, None)
+        assert validate_repo("owner/repo") == ("owner/repo", None)
+        assert validate_repo("github.example.com/owner/repo.name") == (
+            "github.example.com/owner/repo.name",
+            None,
+        )
+
+    @pytest.mark.parametrize(
+        "bad_repo",
+        ["--help", "-Rfoo/bar", "owner/--flag", "owner/../repo", "owner repo", "onlyone", 123, True, ["owner/repo"]],
+    )
+    def test_core_functions_reject_invalid_repo_without_calling_gh(self, bad_repo):
+        from graphify.prs import fetch_pr, fetch_pr_files, fetch_prs
+
+        with patch("graphify.prs._gh", side_effect=AssertionError("_gh should not run")), \
+             patch("graphify.prs.subprocess.run", side_effect=AssertionError("subprocess should not run")):
+            with pytest.raises(ValueError, match="OWNER/REPO"):
+                _detect_default_branch(bad_repo)
+            with pytest.raises(ValueError, match="OWNER/REPO"):
+                fetch_prs(repo=bad_repo)
+            with pytest.raises(ValueError, match="OWNER/REPO"):
+                fetch_pr(1, repo=bad_repo)
+            with pytest.raises(ValueError, match="OWNER/REPO"):
+                fetch_pr_files(1, repo=bad_repo)
+
+    def test_validate_base_rejects_flags_whitespace_and_non_strings(self):
+        from graphify.prs import validate_base
+
+        assert validate_base(None) == (None, None)
+        assert validate_base("") == (None, None)
+        assert validate_base("release/v8") == ("release/v8", None)
+        for bad_base in ("--all", "-b", "main branch", "main\n", 123, True):
+            val, err = validate_base(bad_base)
+            assert val is None
+            assert err == "error: base must be a valid branch name"

@@ -241,3 +241,20 @@ def test_query_graph_rejects_missing_or_non_string_question(mcp):
         assert "error: question must be a string" in _call(
             client, headers, "query_graph", args, req_id
         )
+
+
+def test_pr_tools_reject_invalid_repo_and_base_without_calling_gh(mcp, monkeypatch):
+    from graphify import prs as prs_mod
+
+    monkeypatch.setattr(
+        prs_mod, "_gh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("_gh should not run"))
+    )
+    client, headers = mcp
+    for req_id, tool in enumerate(("list_prs", "triage_prs"), 20):
+        assert "OWNER/REPO" in _call(client, headers, tool, {"repo": "--help"}, req_id)
+        assert "error: base must be a valid branch name" in _call(
+            client, headers, tool, {"base": "--all"}, req_id + 10
+        )
+    assert "OWNER/REPO" in _call(
+        client, headers, "get_pr_impact", {"pr_number": 1, "repo": 123}, 40
+    )
