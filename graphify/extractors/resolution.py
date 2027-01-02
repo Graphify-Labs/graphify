@@ -4127,8 +4127,10 @@ def _python_call_identifier(node, source: bytes) -> str | None:
     return None
 
 
-def _python_literal_boolean(node, values: dict[int, bool | None]) -> bool | None:
-    """Read Boolean literals through grouping, not, and short-circuit operators."""
+def _python_literal_boolean(
+    node, source: bytes, values: dict[int, bool | None], flag: tuple[str, bool] | None = None,
+) -> bool | None:
+    """Read literal Booleans and proven flags along the short-circuit path."""
     pending = [node]
     while pending:
         current = pending[-1]
@@ -4146,6 +4148,8 @@ def _python_literal_boolean(node, values: dict[int, bool | None]) -> bool | None
         elif kind == "boolean_operator":
             operand = current.child_by_field_name("left")
         value = kind == "true" if kind in ("true", "false") else None
+        if kind == "identifier" and flag is not None and _read_text(current, source) == flag[0]:
+            value = flag[1]
         if operand is not None:
             if operand.id not in values:
                 pending.append(operand)
@@ -4166,7 +4170,37 @@ def _python_literal_boolean(node, values: dict[int, bool | None]) -> bool | None
     return values[node.id]
 
 
-def _python_eager_calls(nodes, source: bytes):
+def _python_module_if_flag(node, source: bytes, module_bindings: dict[str, list]) -> tuple[str, bool] | None:
+    """Read a direct module Boolean assignment across inert statements only."""
+    statement = node.prev_named_sibling
+    while statement is not None and statement.type != "expression_statement":
+        if statement.type not in ("comment", "pass_statement"):
+            if (statement.type != "function_definition" or statement.child_by_field_name("return_type") is not None
+                    or statement.child_by_field_name("type_parameters") is not None):
+                return None
+            parameters = statement.child_by_field_name("parameters")
+            definition_name = statement.child_by_field_name("name")
+            if (parameters is None or any(child.type not in ("identifier", "comment") for child in parameters.named_children)
+                    or definition_name is None or not _read_text(definition_name, source).isascii()):
+                return None
+        statement = statement.prev_named_sibling
+    if statement is None or statement.named_child_count != 1:
+        return None
+    binding = statement.named_children[0]
+    if binding.type != "assignment" or binding.child_by_field_name("type") is not None:
+        return None
+    left = binding.child_by_field_name("left")
+    right = binding.child_by_field_name("right")
+    if left is None or left.type != "identifier" or right is None:
+        return None
+    name = _read_text(left, source)
+    if not name.isascii() or module_bindings.get(name) != [binding]:
+        return None
+    value = _python_literal_boolean(right, source, {})
+    return (name, value) if value is not None else None
+
+
+def _python_eager_calls(nodes, source: bytes, *, module_bindings: dict[str, list] | None = None):
     """Bare calls in straight-line expressions and definition-time expressions."""
     pending = list(nodes)
     # Reuse truth facts as the eager walk descends a chain of Boolean operands.
@@ -4184,7 +4218,11 @@ def _python_eager_calls(nodes, source: bytes):
             if condition is None:
                 continue
             pending.append(condition)
-            value = _python_literal_boolean(condition, boolean_values)
+            flag = None
+            if (module_bindings is not None and node.type == "if_statement"
+                    and node.parent is not None and node.parent.type == "module"):
+                flag = _python_module_if_flag(node, source, module_bindings)
+            value = _python_literal_boolean(condition, source, boolean_values, flag)
             if node.type == "boolean_operator":
                 operator = node.child_by_field_name("operator")
                 if value is not None and operator is not None and operator.type == ("and" if value else "or"):
@@ -4261,7 +4299,7 @@ def _python_calls_before_module_imports(
     if not last_import:
         return frozenset()
     pre_import_statements = (node for node in root_node.named_children if node.start_byte < last_import)
-    for name, invocation in _python_eager_calls(pre_import_statements, source):
+    for name, invocation in _python_eager_calls(pre_import_statements, source, module_bindings=module_bindings):
         if invocation.start_byte >= last_import:
             continue
         definition = _python_single_binding_before(name, invocation.start_byte, module_bindings)

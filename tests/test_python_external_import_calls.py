@@ -229,6 +229,47 @@ def test_plain_module_reexport_eager_literal_branch_class_and_alias(
     assert {call for call in _calls(result) if call[2] == "core.py"} == expected
 
 
+@pytest.mark.parametrize(("source", "resolves"), [
+    pytest.param("def start(): return target()\nflag = True\nif flag: start()\n", False, id="preceding"),
+    pytest.param("def start(): return target()\nflag = False\nif not flag: start()\n", False, id="negated"),
+    pytest.param("def start(): return target()\nflag = (True)\nif (flag): start()\n", False, id="grouped"),
+    pytest.param("def start(): return target()\nflag = True\nif flag and start(): pass\n", False, id="eager-and"),
+    pytest.param("def start(): return target()\nflag = False\nif flag or start(): pass\n", False, id="eager-or"),
+    pytest.param(
+        "def start(): return target()\ndef reset():\n    global flag\n    flag = False\n    return True\n"
+        "flag = True\nif reset() and flag and start(): pass\n", True, id="unknown-left-mutation",
+    ),
+    pytest.param(
+        "def start(): return target()\ndef reset():\n    global flag\n    flag = False\n"
+        "flag = True\nif (reset(), flag and start()): pass\n", True, id="guard-tuple-mutation",
+    ),
+    pytest.param("flag = True\ndef start(): return target()\nif flag: start()\n", False, id="before-definition"),
+    pytest.param("def start(): return target()\nflag = False\nif flag: pass\nelse: start()\n", False, id="false-else"),
+    pytest.param("def start(): return target()\nflag = False\nif flag: start()\n", True, id="dead-branch"),
+    pytest.param("def start(): return target()\nflag = True\nflag = False\nif flag: start()\n", True, id="rebound"),
+    pytest.param(
+        "def start(): return target()\ndef reset():\n    global flag\n    flag = False\n"
+        "flag = True\nreset()\nif flag: start()\n", True, id="intervening-invocation",
+    ),
+    pytest.param(
+        "def reset():\n    global flag\n    flag = False\nflag = True\n"
+        "def start(default=reset()): return target()\nif flag: start()\n", True, id="eager-default",
+    ),
+    pytest.param("def start(): return target()\nflag = bool(0)\nif flag: start()\n", True, id="unknown"),
+    pytest.param(
+        "def start(): return target()\nflag = True\n"
+        "class App:\n    flag = False\n    if flag: start()\n", True, id="class-shadow",
+    ),
+])
+def test_plain_module_reexport_eager_module_flag(tmp_path: Path, source: str, resolves: bool) -> None:
+    app = _write(tmp_path, "app.py", source + "from bridge import target\n")
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    expected = {("start()", "target()", "core.py", "EXTRACTED")} if resolves else set()
+    assert {call for call in _calls(result) if call[2] == "core.py"} == expected
+
+
 def test_plain_module_reexport_eager_call_invalidates_incremental_binding(tmp_path: Path) -> None:
     app = _write(tmp_path, "app.py", "def start(): return target()\nfrom bridge import target\n")
     bridge = _write(tmp_path, "bridge.py", "from core import target\n")
