@@ -169,3 +169,98 @@ def test_label_batch_retry_keeps_a_safe_output_token_floor(monkeypatch):
 
     assert result == {1: "Label 1", 2: "Label 2"}
     assert token_budgets == [512, 512, 512]
+
+
+_CONFIG_ERROR_CASES = {
+    "missing_api_key": ("gemini", {}),
+    "unknown_backend": ("no-such-backend", {}),
+    "missing_azure_endpoint": ("azure", {"AZURE_OPENAI_API_KEY": "test-key"}),
+    "metadata_ollama_url": ("ollama", {"OLLAMA_BASE_URL": "http://169.254.169.254/v1"}),
+    "invalid_ollama_seed": ("ollama", {"GRAPHIFY_OLLAMA_SEED": "not-a-number"}),
+    "malformed_claude_cli_args": ("claude-cli", {"GRAPHIFY_CLAUDE_CLI_ARGS": "--add-dir 'unfinished"}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CONFIG_ERROR_CASES))
+def test_a_config_error_is_raised_once_not_split_retried(monkeypatch, capsys, case):
+    """A config error raised before any request (#6170) is not a parse failure:
+    it must reach the caller after one attempt, not be split-retried as
+    "still unparseable" (1 + 2 + 4 + 8 = 15 calls for a full batch)."""
+    backend, env = _CONFIG_ERROR_CASES[case]
+    for name in (
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT", "OLLAMA_API_KEY", "OLLAMA_BASE_URL",
+        "OLLAMA_HOST", "GRAPHIFY_OLLAMA_SEED", "GRAPHIFY_CLAUDE_CLI_ARGS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    # claude-cli: find a fake binary, and fail loudly if anything is run.
+    monkeypatch.setattr("shutil.which", lambda name: f"/fake/bin/{name}")
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *a, **k: pytest.fail("no subprocess may run for a config error"),
+    )
+    real_call_llm = llm_mod._call_llm
+    calls = {"n": 0}
+
+    def counting_call_llm(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        return real_call_llm(prompt, **kwargs)
+
+    monkeypatch.setattr(llm_mod, "_call_llm", counting_call_llm)
+    cids = list(range(1, 17))
+
+    with pytest.raises(ValueError):
+        llm_mod._label_batch_with_retry(
+            cids, [f"Community {cid}: node_{cid}" for cid in cids],
+            backend=backend, model=None,
+        )
+
+    assert calls["n"] == 1
+    assert "still unparseable" not in capsys.readouterr().err
+
+
+def test_a_config_error_in_a_retried_half_is_not_swallowed(monkeypatch):
+    """A config error raised by a retried half propagates as it is; it is not
+    collected as that half's parse failure (#6170)."""
+    calls = {"n": 0}
+
+    def fake_call_llm(prompt: str, **_kwargs) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "{this is not valid json, missing quotes"
+        raise llm_mod._BackendConfigError("No API key for backend 'gemini'.")
+
+    monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
+
+    with pytest.raises(llm_mod._BackendConfigError):
+        llm_mod._label_batch_with_retry(
+            [1, 2, 3, 4], [f"Community {cid}: node_{cid}" for cid in (1, 2, 3, 4)],
+            backend="gemini", model=None,
+        )
+
+    assert calls["n"] == 2
+
+
+def test_an_error_after_a_request_is_still_split_retried(monkeypatch):
+    """Only config errors skip the retry: a plain ValueError raised after a
+    request (an empty or filtered reply) still splits the batch (#6170)."""
+    prompts: list[list[int]] = []
+
+    def fake_call_llm(prompt: str, **_kwargs) -> str:
+        cids = [int(m) for m in re.findall(r"Community (\d+):", prompt)]
+        prompts.append(cids)
+        if len(prompts) == 1:
+            raise ValueError("LLM returned empty or filtered response")
+        return json.dumps({str(cid): f"Label {cid}" for cid in cids})
+
+    monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
+
+    result = llm_mod._label_batch_with_retry(
+        [1, 2, 3, 4], [f"Community {cid}: node_{cid}" for cid in (1, 2, 3, 4)],
+        backend="gemini", model=None,
+    )
+
+    assert result == {cid: f"Label {cid}" for cid in (1, 2, 3, 4)}
+    assert prompts == [[1, 2, 3, 4], [1, 2], [3, 4]]
