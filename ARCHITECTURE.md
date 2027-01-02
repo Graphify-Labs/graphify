@@ -389,7 +389,8 @@ module. Calls evaluated during module loading, including class bodies, defaults
 and decorators evaluated then, still require an earlier import. Conditional,
 wildcard and function-local forwarding imports supply no binding for this pass.
 Unavailable or cyclic origins remain unresolved. Package
-initializer re-exports use their existing resolver.
+initializer re-exports use their existing resolver. Repeated calls through a
+module re-export keep their distinct source lines on one call edge.
 
 The caller's file record retains the paths used to resolve a module re-export.
 Incremental commands refresh callers when one of those paths changes, including

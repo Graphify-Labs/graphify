@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from graphify.build import edge_lines
 from graphify.extract import extract
 
 
@@ -130,6 +131,30 @@ def test_python_call_through_plain_module_reexport(tmp_path: Path, app_source: s
         resolution_context_edges=result["edges"],
     )
     assert _calls(incremental, result["nodes"]) == _calls(result)
+
+
+def test_plain_module_reexport_keeps_each_call_site(tmp_path: Path) -> None:
+    app = _write(tmp_path, "app.py", (
+        "from bridge import target\n"
+        "def start():\n"
+        "    target(); target()\n"
+        "    return target()\n"
+    ))
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
+    full = extract([app, bridge, core], **options)
+    warm = extract([app, bridge, core], **options)
+    incremental = extract(
+        [app], **options,
+        resolution_context_nodes=full["nodes"],
+        resolution_context_edges=full["edges"],
+    )
+    for result in (full, warm, incremental):
+        call, = (edge for edge in result["edges"] if edge["relation"] == "calls")
+        assert (call["source"], call["target"], call["confidence"]) == ("app_start", "core_target", "EXTRACTED")
+        assert edge_lines(call) == [3, 4]
+        assert len(call["also_seen"]) == 1
 
 
 def test_python_call_through_aliased_module_reexport_chain(tmp_path: Path) -> None:

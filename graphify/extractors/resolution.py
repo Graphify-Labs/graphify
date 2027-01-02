@@ -1673,9 +1673,18 @@ def _apply_symbol_resolution_facts(
         source: str, target: str, relation: str, context: str, line: int, source_path: Path,
         target_file: str | None = None, local_alias: str | None = None, type_only: bool = False,
         python_reexport_name: str | None = None, deferred: bool = False,
+        keep_call_site: bool = False,
     ) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
+            if keep_call_site:
+                from graphify.build import _fold_also_seen
+
+                _fold_also_seen(existing_edges[key], {
+                    "confidence": "EXTRACTED",
+                    "source_file": str(source_path),
+                    "source_location": f"L{line}",
+                })
             # One edge per symbol, but `from .core import helper` and `from .core
             # import helper as assist` bind two names to it: keep them all.
             if python_reexport_name is not None:
@@ -2032,6 +2041,7 @@ def _apply_symbol_resolution_facts(
             call["caller_nid"], target_id, "calls", "call",
             int(call["source_location"].removeprefix("L")), source_path,
             target_file=str(path_by_resolved.get(origin[0], origin[0])),
+            keep_call_site=True,
         )
     if python_dependencies:
         root_resolved = _resolve_cached(root)
