@@ -109,15 +109,20 @@ def test_internal_import_still_resolves_to_its_declared_module(tmp_path: Path, a
     assert _calls(result) == {("check()", "text()", "tools/convert.py", "EXTRACTED")}
 
 
-def test_python_call_through_plain_module_reexport(tmp_path: Path) -> None:
-    app = _write(tmp_path, "app.py", "from bridge import target\ndef start(): return target()\n")
+@pytest.mark.parametrize(("app_source", "caller"), [
+    ("from bridge import target\ndef start(): return target()\n", "start()"),
+    ("def start(): return target()\nfrom bridge import target\n", "start()"),
+    ("class App:\n    async def start(self): return target()\nfrom bridge import target\n", ".start()"),
+], ids=["early-import", "late-import", "late-import-method"])
+def test_python_call_through_plain_module_reexport(tmp_path: Path, app_source: str, caller: str) -> None:
+    app = _write(tmp_path, "app.py", app_source)
     bridge = _write(tmp_path, "bridge.py", "from core import target\n")
     core = _write(tmp_path, "core.py", "def target(): pass\n")
     decoy = _write(tmp_path, "other.py", "def target(): pass\n")
     options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
     for _ in range(2):
         result = extract([app, bridge, core, decoy], **options)
-        assert _calls(result) == {("start()", "target()", "core.py", "EXTRACTED")}
+        assert _calls(result) == {(caller, "target()", "core.py", "EXTRACTED")}
 
     incremental = extract(
         [app], **options,
@@ -170,14 +175,17 @@ def test_plain_module_reexport_needs_an_unambiguous_module_binding(tmp_path: Pat
     ("def target(): pass\n", "def start():\n    from other import target\n    return target()\n",
      {("start()", "target()", "other.py", "EXTRACTED")}),
 ])
+@pytest.mark.parametrize("late_import", [False, True], ids=["early-import", "late-import"])
 def test_plain_module_reexport_respects_lexical_bindings(
     tmp_path: Path, core_source: str, app_body: str, expected: set[tuple[str, str, str, str]],
+    late_import: bool,
 ) -> None:
+    import_line = "from bridge import target\n"
     paths = [
         _write(tmp_path, "core.py", core_source),
         _write(tmp_path, "other.py", "def target(): pass\n"),
         _write(tmp_path, "bridge.py", "from core import target\n"),
-        _write(tmp_path, "app.py", "from bridge import target\n" + app_body),
+        _write(tmp_path, "app.py", app_body + import_line if late_import else import_line + app_body),
     ]
     result = extract(paths, root=tmp_path, cache_root=tmp_path / "out", parallel=False)
     assert _calls(result) == expected

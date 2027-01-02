@@ -4123,7 +4123,10 @@ class _PythonImportBinding:
     module_import_end: int | None
 
 
-_PythonImportScopes = dict[str, tuple[tuple[int, int, int, int], ...]]
+@dataclass(frozen=True)
+class _PythonImportScopes:
+    local_imports: dict[str, tuple[tuple[int, int, int, int], ...]]
+    function_bodies: tuple[tuple[int, int], ...]
 
 
 def _extend_symbol_resolution_facts(
@@ -4356,11 +4359,12 @@ def _collect_python_facts_for_path(
     facts = _SymbolResolutionFacts()
     parsed = _parse_python_tree(path)
     if parsed is None:
-        return facts, {}, {}
+        return facts, {}, _PythonImportScopes({}, ())
     source, root_node = parsed
     imported_names: dict[str, _PythonImportBinding] = {}
     unresolved: dict[str, str] = {}
     local_import_scopes: dict[str, list[tuple[int, int, int, int]]] = {}
+    function_bodies: list[tuple[int, int]] = []
     top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
 
     # A function-local import binds its name only inside that function's own
@@ -4392,6 +4396,10 @@ def _collect_python_facts_for_path(
                 facts.python_module_callable_bindings.add((file_path, name))
 
     for node in _walk_python_tree(root_node):
+        if node.type == "function_definition":
+            body = node.child_by_field_name("body")
+            if body is not None:
+                function_bodies.append((body.start_byte, body.end_byte))
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4520,12 +4528,13 @@ def _collect_python_facts_for_path(
                     node.start_point[0] + 1,
                 )
             )
-    frozen_scopes: _PythonImportScopes = {
-        local: tuple(ranges) for local, ranges in local_import_scopes.items()
-    }
+    scopes = _PythonImportScopes(
+        {local: tuple(ranges) for local, ranges in local_import_scopes.items()},
+        tuple(function_bodies),
+    )
     if unresolved and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
         facts.python_unresolved_imports[_resolve_cached(path)] = unresolved
-    return facts, imported_names, frozen_scopes
+    return facts, imported_names, scopes
 
 
 def _apply_python_import_bindings(
@@ -4533,7 +4542,7 @@ def _apply_python_import_bindings(
     root_resolved: Path,
     calls_by_file: dict[Path, list[dict]],
     imported_names: dict[str, _PythonImportBinding],
-    local_import_scopes: _PythonImportScopes,
+    import_scopes: _PythonImportScopes,
 ) -> None:
     # Constrain bare-name fallback to the explicitly imported name and
     # module, including imports the fact resolver could not resolve (#5229).
@@ -4550,7 +4559,7 @@ def _apply_python_import_bindings(
         binding = imported_names.get(name)
         if binding is None:
             continue
-        scopes = local_import_scopes.get(name, ())
+        scopes = import_scopes.local_imports.get(name, ())
         if call.get("indirect"):
             if binding.target[0] == name:
                 continue
@@ -4569,8 +4578,14 @@ def _apply_python_import_bindings(
             if scopes and (not site or any(start <= site[0] < end for start, end, _, _ in scopes)):
                 continue  # A nearer import shadows the module binding.
             if (site and binding.target[2] is not None and binding.stays_bound
-                    and binding.module_import_end is not None and site[0] >= binding.module_import_end):
-                call["_python_stable_from_import"] = True
+                    and binding.module_import_end is not None):
+                # Function bodies can run after module initialization. Eager
+                # expressions still need the import to precede the call.
+                start = site[0]
+                if start >= binding.module_import_end or any(
+                    first <= start < last for first, last in import_scopes.function_bodies
+                ):
+                    call["_python_stable_from_import"] = True
         call["_python_import_binding"] = binding.target
 
 
@@ -4699,20 +4714,20 @@ def _collect_python_symbol_resolution_facts(
     if workers > 1:
         results = _python_facts_parallel(py_paths, root, ambiguous_python_modules, workers)
         if results is not None:
-            for path, (per_file, imported_names, local_import_scopes) in zip(py_paths, results):
+            for path, (per_file, imported_names, import_scopes) in zip(py_paths, results):
                 _extend_symbol_resolution_facts(facts, per_file)
                 _apply_python_import_bindings(
                     path,
                     root_resolved,
                     calls_by_file,
                     imported_names,
-                    local_import_scopes,
+                    import_scopes,
                 )
             return
 
     # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
-        per_file, imported_names, local_import_scopes = _collect_python_facts_for_path(
+        per_file, imported_names, import_scopes = _collect_python_facts_for_path(
             path,
             root,
             ambiguous_python_modules,
@@ -4723,7 +4738,7 @@ def _collect_python_symbol_resolution_facts(
             root_resolved,
             calls_by_file,
             imported_names,
-            local_import_scopes,
+            import_scopes,
         )
 
 def _collect_js_reexport_context(
