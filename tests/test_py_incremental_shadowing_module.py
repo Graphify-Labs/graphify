@@ -258,6 +258,53 @@ def test_changed_initializer_refreshes_unchanged_clients(
     assert _shape(inc) == expected
 
 
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_changed_module_reexport_refreshes_unchanged_client(
+    tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
+    monkeypatch.delenv("GRAPHIFY_FORCE", raising=False)
+    _write(tmp_path, {
+        "core.py": "def target(): pass\n",
+        "other.py": "def target(): pass\n",
+        "relay.py": "from bridge import target as run\n",
+        "app.py": "from relay import run\ndef start(): return run()\n",
+        "bridge.py": "from core import target\n",
+    })
+    for changed, statement, expected in (
+        ("bridge.py", "from core import target\n", {"core_target"}),
+        ("bridge.py", "from other import target\n", {"other_target"}),
+        ("bridge.py", "target = None\n", set()),
+        ("bridge.py", "from core import target\n", {"core_target"}),
+        ("core.py", "def target(): pass\ntarget = None\n", set()),
+        ("core.py", "def target(): pass\n", {"core_target"}),
+    ):
+        _write(tmp_path, {changed: statement})
+        _run(tmp_path, command)
+        _, edges = _shape(tmp_path)
+        assert {target for owner, target, rel in edges if owner == "app_start" and rel == "calls"} == expected
+
+
+def test_module_reexport_refresh_uses_only_recorded_call_paths(tmp_path: Path) -> None:
+    from graphify.watch import _py_shadowed_importers
+
+    files = {name: "" for name in ("core.py", "bridge.py", "app.py", "direct.py", "consumer.py")}
+    _write(tmp_path, files)
+    nodes: list[dict] = [{"id": name, "source_file": name} for name in files]
+    app_node = next(node for node in nodes if node["id"] == "app.py")
+    app_node["_python_reexport_dependencies"] = ["bridge.py", "core.py"]
+    edges = [
+        {"source": src, "target": dest, "source_file": src, "relation": "imports_from", "context": "import"}
+        for src, dest in (("bridge.py", "core.py"), ("app.py", "bridge.py"),
+                          ("direct.py", "core.py"), ("consumer.py", "direct.py"))
+    ]
+    result = _py_shadowed_importers(
+        [tmp_path / "core.py"], [tmp_path / name for name in files], nodes, edges,
+        lambda path: (tmp_path / path).as_posix(), set(),
+    )
+    assert result == [tmp_path / "app.py"]
+
+
 @pytest.mark.parametrize("wrapper_after", [True, False], ids=["alias-to-wrapper", "wrapper-to-alias"])
 def test_update_retargets_unchanged_client_when_alias_becomes_wrapper_or_back(
     tmp_path: Path, wrapper_after: bool, monkeypatch: pytest.MonkeyPatch,

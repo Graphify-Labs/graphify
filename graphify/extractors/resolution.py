@@ -1673,9 +1673,18 @@ def _apply_symbol_resolution_facts(
         source: str, target: str, relation: str, context: str, line: int, source_path: Path,
         target_file: str | None = None, local_alias: str | None = None, type_only: bool = False,
         python_reexport_name: str | None = None, deferred: bool = False,
+        keep_call_site: bool = False,
     ) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
+            if keep_call_site:
+                from graphify.build import _fold_also_seen
+
+                _fold_also_seen(existing_edges[key], {
+                    "confidence": "EXTRACTED",
+                    "source_file": str(source_path),
+                    "source_location": f"L{line}",
+                })
             # One edge per symbol, but `from .core import helper` and `from .core
             # import helper as assist` bind two names to it: keep them all.
             if python_reexport_name is not None:
@@ -1997,6 +2006,51 @@ def _apply_symbol_resolution_facts(
                     edge["target"] = target_id
                     edge["target_file"] = str(path_by_resolved.get(origin[0], origin[0]))
             break
+
+    # A stable named import can make a callable available through ordinary
+    # modules. Use the exact binding, ahead of the name-based call fallback.
+    python_module_exports = facts.python_module_reexports
+    callable_ids = {
+        node["id"] for node in (*nodes, *(resolution_context_nodes or ())) if node.get("_callable")
+    } if python_module_exports and raw_calls else set()
+    python_dependencies: dict[str, set[Path]] = {}
+    for call in raw_calls or ():
+        if not call.get("_python_stable_from_import") or call.get("_ambiguous_python_import"):
+            continue
+        name, _, target_file = call["_python_import_binding"]
+        origin = (_resolve_cached(target_file), name)
+        if origin[0].stem == "__init__" or (origin not in python_module_exports and origin in symbol_nodes):
+            continue  # Ordinary direct imports already have their own resolution.
+        seen: set[tuple[Path, str]] = set()
+        while origin in python_module_exports and origin not in seen:
+            seen.add(origin)
+            origin = python_module_exports[origin]
+        source_path = Path(call["source_file"])
+        if source_id := source_file_id.get(_resolve_cached(source_path)):
+            # Even an unresolved binding can become a re-export on the next
+            # edit. Save its exact path so the caller is refreshed then too.
+            dependencies = python_dependencies.setdefault(source_id, set())
+            dependencies.add(origin[0])
+            dependencies.update(path for path, _ in seen)
+        target_id = symbol_nodes.get(origin)
+        if (not seen or origin in seen or target_id is None
+                or origin not in facts.python_module_callable_bindings
+                or origin in member_symbol_keys or target_id not in callable_ids):
+            continue
+        add_edge(
+            call["caller_nid"], target_id, "calls", "call",
+            int(call["source_location"].removeprefix("L")), source_path,
+            target_file=str(path_by_resolved.get(origin[0], origin[0])),
+            keep_call_site=True,
+        )
+    if python_dependencies:
+        root_resolved = _resolve_cached(root)
+        for node in nodes:
+            if dependencies := python_dependencies.get(node["id"]):
+                node["_python_reexport_dependencies"] = sorted(
+                    path.relative_to(root_resolved).as_posix()
+                    for path in dependencies if path.is_relative_to(root_resolved)
+                )
 
     unresolved_package_imports: list[tuple[str, Path, Path, int]] = []
     for import_fact in facts.imports:
@@ -4076,9 +4130,13 @@ class _PythonImportBinding:
     target: tuple[str, str, str | None]
     stays_bound: bool
     line: int
+    module_import_end: int | None
 
 
-_PythonImportScopes = dict[str, tuple[tuple[int, int, int, int], ...]]
+@dataclass(frozen=True)
+class _PythonImportScopes:
+    local_imports: dict[str, tuple[tuple[int, int, int, int], ...]]
+    function_bodies: tuple[tuple[int, int], ...]
 
 
 def _extend_symbol_resolution_facts(
@@ -4093,6 +4151,8 @@ def _extend_symbol_resolution_facts(
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
     facts.python_unresolved_imports.update(per_file.python_unresolved_imports)
+    facts.python_module_reexports.update(per_file.python_module_reexports)
+    facts.python_module_callable_bindings.update(per_file.python_module_callable_bindings)
     facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
     facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
@@ -4208,6 +4268,8 @@ def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
                     bind([_read_text(imported.named_children[0], source)], node)
         elif kind == "import_from_statement":
             bind([local for _, local in _python_imported_names(node, source)], node)
+            if any(c.type == "wildcard_import" for c in node.children):
+                bind(["*"], node)
         elif kind == "case_clause":
             bind(_python_match_captures(node, source), node)
         stack.extend(node.children)
@@ -4307,11 +4369,12 @@ def _collect_python_facts_for_path(
     facts = _SymbolResolutionFacts()
     parsed = _parse_python_tree(path)
     if parsed is None:
-        return facts, {}, {}
+        return facts, {}, _PythonImportScopes({}, ())
     source, root_node = parsed
     imported_names: dict[str, _PythonImportBinding] = {}
     unresolved: dict[str, str] = {}
     local_import_scopes: dict[str, list[tuple[int, int, int, int]]] = {}
+    function_bodies: list[tuple[int, int]] = []
     top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
 
     # A function-local import binds its name only inside that function's own
@@ -4330,7 +4393,23 @@ def _collect_python_facts_for_path(
                 import_scope_by_node_id[node.id] = scope_source_id
 
     module_bindings = _python_module_bindings(root_node, source)
+    static_module_imports = not root_node.has_error and "*" not in module_bindings
+    file_path = _resolve_cached(path)
+    if static_module_imports:
+        for name, bindings in module_bindings.items():
+            if len(bindings) != 1 or bindings[0].type not in ("function_definition", "class_definition"):
+                continue
+            parent = bindings[0].parent
+            if parent is not None and parent.type == "decorated_definition":
+                parent = parent.parent
+            if parent == root_node:
+                facts.python_module_callable_bindings.add((file_path, name))
+
     for node in _walk_python_tree(root_node):
+        if node.type == "function_definition":
+            body = node.child_by_field_name("body")
+            if body is not None:
+                function_bodies.append((body.start_byte, body.end_byte))
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4356,7 +4435,7 @@ def _collect_python_facts_for_path(
         if node.parent is not None and node.parent.type == "module":
             external = level == 0 and bool(module_name) and target_path is None
             for imported, local in imported_pairs:
-                stays_bound = (external or imported != local) and _python_import_stays_bound(
+                stays_bound = _python_import_stays_bound(
                     node, local, source, module_bindings,
                 )
                 if external and stays_bound:
@@ -4367,6 +4446,7 @@ def _collect_python_facts_for_path(
                     (imported, module_name if level == 0 else "",
                      str(target_path) if target_path is not None else None),
                     stays_bound, node.start_point[0] + 1,
+                    node.end_byte if static_module_imports else None,
                 )
         if target_path is not None:
             # #1146: `from pkg import submod` — if the target is a package
@@ -4412,11 +4492,17 @@ def _collect_python_facts_for_path(
                     continue
             if target_path is None:
                 continue  # a namespace package owns no symbols of its own to bind
+            is_package = path.stem == "__init__"
+            if (not is_package and static_module_imports and node.parent == root_node
+                    and not any(b.type in ("function_definition", "class_definition")
+                                for b in module_bindings.get(local_name, ()))
+                    and _python_import_stays_bound(node, local_name, source, module_bindings)):
+                facts.python_module_reexports[(file_path, local_name)] = (_resolve_cached(target_path), imported_name)
             facts.imports.append(
                 _SymbolImportFact(
                     path, local_name, target_path, imported_name, line,
                     import_scope_by_node_id.get(node.id),
-                    python_reexport=path.stem == "__init__"
+                    python_reexport=is_package
                     and _python_import_stays_bound(node, local_name, source, module_bindings),
                 )
             )
@@ -4452,12 +4538,13 @@ def _collect_python_facts_for_path(
                     node.start_point[0] + 1,
                 )
             )
-    frozen_scopes: _PythonImportScopes = {
-        local: tuple(ranges) for local, ranges in local_import_scopes.items()
-    }
+    scopes = _PythonImportScopes(
+        {local: tuple(ranges) for local, ranges in local_import_scopes.items()},
+        tuple(function_bodies),
+    )
     if unresolved and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
         facts.python_unresolved_imports[_resolve_cached(path)] = unresolved
-    return facts, imported_names, frozen_scopes
+    return facts, imported_names, scopes
 
 
 def _apply_python_import_bindings(
@@ -4465,7 +4552,7 @@ def _apply_python_import_bindings(
     root_resolved: Path,
     calls_by_file: dict[Path, list[dict]],
     imported_names: dict[str, _PythonImportBinding],
-    local_import_scopes: _PythonImportScopes,
+    import_scopes: _PythonImportScopes,
 ) -> None:
     # Constrain bare-name fallback to the explicitly imported name and
     # module, including imports the fact resolver could not resolve (#5229).
@@ -4482,7 +4569,7 @@ def _apply_python_import_bindings(
         binding = imported_names.get(name)
         if binding is None:
             continue
-        scopes = local_import_scopes.get(name, ())
+        scopes = import_scopes.local_imports.get(name, ())
         if call.get("indirect"):
             if binding.target[0] == name:
                 continue
@@ -4500,6 +4587,15 @@ def _apply_python_import_bindings(
             site = call.get("_python_call_site")
             if scopes and (not site or any(start <= site[0] < end for start, end, _, _ in scopes)):
                 continue  # A nearer import shadows the module binding.
+            if (site and binding.target[2] is not None and binding.stays_bound
+                    and binding.module_import_end is not None):
+                # Function bodies can run after module initialization. Eager
+                # expressions still need the import to precede the call.
+                start = site[0]
+                if start >= binding.module_import_end or any(
+                    first <= start < last for first, last in import_scopes.function_bodies
+                ):
+                    call["_python_stable_from_import"] = True
         call["_python_import_binding"] = binding.target
 
 
@@ -4628,20 +4724,20 @@ def _collect_python_symbol_resolution_facts(
     if workers > 1:
         results = _python_facts_parallel(py_paths, root, ambiguous_python_modules, workers)
         if results is not None:
-            for path, (per_file, imported_names, local_import_scopes) in zip(py_paths, results):
+            for path, (per_file, imported_names, import_scopes) in zip(py_paths, results):
                 _extend_symbol_resolution_facts(facts, per_file)
                 _apply_python_import_bindings(
                     path,
                     root_resolved,
                     calls_by_file,
                     imported_names,
-                    local_import_scopes,
+                    import_scopes,
                 )
             return
 
     # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
-        per_file, imported_names, local_import_scopes = _collect_python_facts_for_path(
+        per_file, imported_names, import_scopes = _collect_python_facts_for_path(
             path,
             root,
             ambiguous_python_modules,
@@ -4652,7 +4748,7 @@ def _collect_python_symbol_resolution_facts(
             root_resolved,
             calls_by_file,
             imported_names,
-            local_import_scopes,
+            import_scopes,
         )
 
 def _collect_js_reexport_context(
@@ -4765,6 +4861,41 @@ def _package_export_context(
         pending.extend(e.target_path for e in context.exports if e.target_path is not None)
 
 
+def _python_module_export_context(
+    paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
+    ambiguous_python_modules: set[str] | None, raw_calls: list[dict] | None,
+) -> None:
+    """Read only unchanged bindings reached by an eligible named call."""
+    pending: list[tuple[Path, str]] = []
+    for call in raw_calls or ():
+        if call.get("_python_stable_from_import") and not call.get("_ambiguous_python_import"):
+            name, _, target_file = call["_python_import_binding"]
+            path = _resolve_cached(target_file)
+            if path.stem != "__init__":
+                pending.append((path, name))
+    if not pending:
+        return
+
+    root = _resolve_cached(root)
+    sources = {s for node in nodes if isinstance(s := node.get("source_file"), str)}
+    live = {_resolve_cached(root / s) for s in sources if effective_suffix(Path(s)) == ".py"}
+    live.difference_update(_resolve_cached(p) for p in paths)
+    seen: set[tuple[Path, str]] = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        path, _ = key
+        if path in live and path.is_relative_to(root) and effective_suffix(path) == ".py":
+            live.remove(path)
+            context, _, _ = _collect_python_facts_for_path(path, root, ambiguous_python_modules or set())
+            facts.python_module_callable_bindings.update(context.python_module_callable_bindings)
+            facts.python_module_reexports.update(context.python_module_reexports)
+        if origin := facts.python_module_reexports.get(key):
+            pending.append(origin)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -4788,6 +4919,9 @@ def _augment_symbol_resolution_edges(
     )
     if resolution_context_nodes:
         _package_export_context(paths, root, resolution_context_nodes, facts, ambiguous_python_modules)
+        _python_module_export_context(
+            paths, root, resolution_context_nodes, facts, ambiguous_python_modules, raw_calls,
+        )
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,

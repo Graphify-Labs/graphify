@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -33,23 +34,31 @@ def test_parallel_python_facts_match_serial_and_raw_bindings(
     )
     app = tmp_path / "app.py"
     app_source = (
-        "from pkg import ping as target\n"
-        "\n"
-        "def run():\n"
+        "target()\n"
+        "@target()\n"
+        "def run(default=target()):\n"
         "    return target()\n"
-        "\n"
+        "class App:\n"
+        "    value = target()\n"
+        "    def method(self, default=target()):\n"
+        "        return target()\n"
         "def shadow():\n"
         "    from pkg import local as target\n"
         "    return target()\n"
+        "from pkg import ping as target\n"
+        "target()\n"
     )
     app.write_text(app_source, encoding="utf-8")
     paths = [app, pkg]
 
-    first_site = app_source.index("target()")
-    second_site = app_source.rindex("target()")
+    source = app.read_bytes()
+    newline = b"\n"
     base_raw_calls = [
-        {"source_file": str(app), "callee": "target", "_python_call_site": (first_site, 0)},
-        {"source_file": str(app), "callee": "target", "_python_call_site": (second_site, 0)},
+        {
+            "source_file": str(app), "callee": "target", "_python_call_site": match.span(),
+            "source_location": f"L{source.count(newline, 0, match.start()) + 1}",
+        }
+        for match in re.finditer(rb"target\(\)", source)
     ]
 
     monkeypatch.setenv("GRAPHIFY_PY_FACT_WORKERS", "1")
@@ -69,11 +78,16 @@ def test_parallel_python_facts_match_serial_and_raw_bindings(
     assert serial.imports and serial.uses
     assert _facts(parallel) == _facts(serial)
 
-    serial_bindings = [call.get("_python_import_binding") for call in serial_calls]
-    parallel_bindings = [call.get("_python_import_binding") for call in parallel_calls]
-    assert parallel_bindings == serial_bindings
-    assert serial_bindings[0] == ("ping", "pkg", str(pkg))
-    assert serial_bindings[1] is None
+    assert parallel_calls == serial_calls
+    binding = ("ping", "pkg", str(pkg))
+    assert [call.get("_python_import_binding") for call in serial_calls] == [
+        binding, binding, binding, binding, binding, binding, binding, None, binding,
+    ]
+    # A function or method body can use a name imported later. Eager module
+    # and class statements, decorators and defaults still need prior imports.
+    assert [call["source_location"] for call in serial_calls if call.get("_python_stable_from_import")] == [
+        "L4", "L8", "L13",
+    ]
 
 
 # Spawns a real process pool; under xdist the spawn guard routes it to the
