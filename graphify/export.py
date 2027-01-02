@@ -337,6 +337,11 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     shrink guard would need to protect (#5245): a source with zero saved
     nodes here has nothing to lose, so its permanent failure alone should not
     arm the guard against an otherwise complete, unrelated run.
+
+    The #3412 self-explained shrink exemption uses
+    :func:`existing_graph_node_ids_by_source` instead (review finding): that
+    check needs to know whether specific nodes survived, which a plain count
+    cannot tell.
     """
     nodes = _load_existing_graph_nodes(path)
     if not isinstance(nodes, list):
@@ -347,6 +352,33 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
             sf = n.get("source_file") or ""
             counts[sf] = counts.get(sf, 0) + 1
     return counts
+
+
+def existing_graph_node_ids_by_source(path: "str | Path"):
+    """Per-``source_file`` node id sets of an existing graph.json.
+
+    Returns a ``dict`` mapping ``source_file`` to the set of its node ids, or
+    ``None``/:data:`MALFORMED_GRAPH` under the same conditions as
+    :func:`existing_graph_node_count` — see :func:`_load_existing_graph_nodes`.
+
+    Used by the #3412 self-explained shrink exemption instead of
+    :func:`existing_graph_node_counts_by_source` (review finding): comparing
+    only per-source COUNTS lets an unflagged source's real nodes be silently
+    dropped and replaced by an equal number of unrelated new ones, which a
+    count comparison cannot tell apart from nothing having happened. Nodes
+    with no ``source_file`` are grouped under the empty string same as the
+    count version, but because survival is now checked per id rather than by
+    total, a loss hidden inside that shared bucket is caught too.
+    """
+    nodes = _load_existing_graph_nodes(path)
+    if not isinstance(nodes, list):
+        return nodes
+    ids: dict[str, set] = {}
+    for n in nodes:
+        if isinstance(n, dict) and n.get("id") is not None:
+            sf = n.get("source_file") or ""
+            ids.setdefault(sf, set()).add(n["id"])
+    return ids
 
 
 def _sanitize_non_finite_json(value: object) -> object:
