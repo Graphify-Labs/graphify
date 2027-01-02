@@ -1341,7 +1341,8 @@ def _java_local_type_refs(
     """``(name, role, line)`` for Java local declaration types.
 
     Covers ordinary locals, enhanced-for variables, try-with-resources
-    resources, and catch formal parameters (including multi-catch). A lambda
+    resources, catch formal parameters (including multi-catch), and
+    pattern-matching ``instanceof`` bindings. A lambda
     has no method node of its own, so locals declared in a lambda body are
     credited to the enclosing method. Locals in a nested or anonymous type's
     methods are left to those methods, which are walked as scopes of their
@@ -1374,6 +1375,7 @@ def _java_local_type_refs(
             "enhanced_for_statement",
             "resource",
             "catch_formal_parameter",
+            "instanceof_expression",
         ):
             if node.type == "catch_formal_parameter":
                 # Multi-catch types sit under catch_type rather than a
@@ -1383,6 +1385,14 @@ def _java_local_type_refs(
                     (child for child in node.children
                      if child.type == "catch_type"),
                     None,
+                )
+            elif node.type == "instanceof_expression":
+                # Only pattern-matching `o instanceof Dep d` declares a local
+                # variable (with a `name` field); plain `o instanceof Dep` does not.
+                type_node = (
+                    node.child_by_field_name("right")
+                    if node.child_by_field_name("name") is not None
+                    else None
                 )
             else:
                 # An existing-variable resource (`try (existing)`) has no

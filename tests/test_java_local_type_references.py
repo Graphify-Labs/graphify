@@ -230,3 +230,27 @@ class Store {
         (".run()", "Item", "local_type"): 2,
         (".run()", "ItemError", "local_type"): 1,
     })
+
+
+def test_java_instanceof_pattern_variable_emits_references(tmp_path):
+    refs = _references(
+        tmp_path,
+        {
+            "Example.java": """import java.util.List;
+class Item {}
+class Box<T> {
+    void check(Object o) {
+        if (o instanceof Item item) {}
+        if (o instanceof List<Item> items) {}
+        if (o instanceof Item) {}
+        if (o instanceof T value) {}
+    }
+}
+""",
+        },
+    )
+
+    assert refs[(".check()", "Item", "local_type", "L5")] == 1
+    assert refs[(".check()", "Item", "generic_arg", "L6")] == 1
+    assert refs[(".check()", "Item", "local_type", "L7")] == 0
+    assert not any(target == "T" for _source, target, _ctx, _line in refs)
