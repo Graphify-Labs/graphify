@@ -384,16 +384,11 @@ Previously emitted false edges are removed when their caller is re-extracted.
 A bare call through an unconditional module-level named import can follow a
 chain of ordinary Python modules to a uniquely bound top-level function or
 class. Each module must bind the exact imported name, including explicit aliases.
-Calls in function and method bodies can use an import that appears later in the
-module. Calls evaluated during module loading, including class bodies, defaults
-and decorators evaluated then, still require an earlier import. A direct,
-unconditional invocation of an undecorated synchronous function during module
-loading also requires an earlier binding for the bare calls it reaches through
-straight-line statements. This check also follows literal Boolean branches,
-direct expressions in plain top-level classes with no class-local binding for
-the callee, and one top-level alias at its assignment. It does not follow
-wrappers or methods, evaluate comprehensions or nonliteral branches, model
-exception handling, or run coroutine and generator bodies.
+Calls in function and method bodies can use a later module-level import.
+These edges describe static bindings. The resolver does not infer whether a
+function runs before the import executes or track dynamic changes to module
+attributes. Calls written directly in module or class bodies, including
+top-level defaults and decorators, still require an earlier import.
 Conditional, wildcard and function-local forwarding imports supply no binding
 for this pass.
 Unavailable or cyclic origins remain unresolved. Package
