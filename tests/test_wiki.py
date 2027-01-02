@@ -4,7 +4,7 @@ import re
 import pytest
 from pathlib import Path
 import networkx as nx
-from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article, _display_label
+from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article, _escape_md_brackets
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
@@ -249,7 +249,7 @@ def test_god_node_article_links_null_label_community(tmp_path):
 
 
 def test_display_label_treats_empty_string_as_unnamed():
-    assert _display_label("") == "unnamed"
+    assert _escape_md_brackets("") == "unnamed"
 
 
 def test_to_wiki_skips_missing_god_node_ids(tmp_path):
