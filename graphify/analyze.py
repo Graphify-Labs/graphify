@@ -1,5 +1,6 @@
 """Graph analysis: god nodes (most connected), surprising connections (cross-community), suggested questions."""
 from __future__ import annotations
+import heapq
 import itertools
 import math
 import random
@@ -367,32 +368,36 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
     """
     node_community = _node_community_map(communities)
     degrees = dict(G.degree())
-    candidates = []
 
-    for u, v, data in G.edges(data=True):
-        relation = data.get("relation", "")
-        if relation in ("imports", "imports_from", "contains", "method"):
-            continue
-        if _is_concept_node(G, u) or _is_concept_node(G, v):
-            continue
-        if _is_file_node(G, u) or _is_file_node(G, v):
-            continue
+    def ranked_edges():
+        for u, v, data in G.edges(data=True):
+            relation = data.get("relation", "")
+            if relation in ("imports", "imports_from", "contains", "method"):
+                continue
+            if _is_concept_node(G, u) or _is_concept_node(G, v):
+                continue
+            if _is_file_node(G, u) or _is_file_node(G, v):
+                continue
 
-        u_source = G.nodes[u].get("source_file", "")
-        v_source = G.nodes[v].get("source_file", "")
+            u_source = G.nodes[u].get("source_file", "")
+            v_source = G.nodes[v].get("source_file", "")
 
-        if not u_source or not v_source or u_source == v_source:
-            continue
+            if not u_source or not v_source or u_source == v_source:
+                continue
 
-        score, reasons = _surprise_score(G, u, v, data, node_community, u_source, v_source, degrees)
+            score, reasons = _surprise_score(G, u, v, data, node_community, u_source, v_source, degrees)
+            yield score, u, v, data, reasons
+
+    # nlargest preserves edge order for ties. Only format the selected rows.
+    results = []
+    for _, u, v, data, reasons in heapq.nlargest(top_n, ranked_edges(), key=lambda edge: edge[0]):
         src_id = data.get("_src", u)
         if src_id not in G.nodes:
             src_id = u
         tgt_id = data.get("_tgt", v)
         if tgt_id not in G.nodes:
             tgt_id = v
-        candidates.append({
-            "_score": score,
+        results.append({
             "source": G.nodes[src_id].get("label", src_id),
             "target": G.nodes[tgt_id].get("label", tgt_id),
             "source_files": [
@@ -400,16 +405,12 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
                 G.nodes[tgt_id].get("source_file", ""),
             ],
             "confidence": data.get("confidence", "EXTRACTED"),
-            "relation": relation,
+            "relation": data.get("relation", ""),
             "why": "; ".join(reasons) if reasons else "cross-file semantic connection",
         })
 
-    candidates.sort(key=lambda x: x["_score"], reverse=True)
-    for c in candidates:
-        c.pop("_score")
-
-    if candidates:
-        return candidates[:top_n]
+    if results:
+        return results
 
     return _cross_community_surprises(G, communities, top_n)
 

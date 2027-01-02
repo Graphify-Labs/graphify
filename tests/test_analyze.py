@@ -1137,3 +1137,27 @@ def test_graph_diff_ignores_null_or_empty_src_tgt_and_preserves_zero():
     diff_added = graph_diff(nx.Graph(), G_added)
     pairs = {(e["source"], e["target"]) for e in diff_added["new_edges"]}
     assert pairs == {("a", "b"), (0, "b")}
+
+
+def test_cross_file_ranking_formats_only_winners_and_preserves_ties(monkeypatch):
+    direction_reads = []
+
+    class EdgeData(dict):
+        def get(self, key, default=None):
+            if key == "_src":
+                direction_reads.append(self["relation"])
+            return super().get(key, default)
+
+    monkeypatch.setattr(nx.MultiDiGraph, "edge_attr_dict_factory", EdgeData)
+    graph = nx.MultiDiGraph()
+    graph.add_node("a", source_file="left.py")
+    graph.add_node("b", source_file="right.py")
+    for relation in ("first", "second", "third"):
+        graph.add_edge("a", "b", relation=relation)
+    graph.add_edge("a", "b", relation="late", confidence="AMBIGUOUS", _src="b", _tgt="a")
+
+    rows = surprising_connections(graph, top_n=2)
+
+    assert [row["relation"] for row in rows] == ["late", "first"]
+    assert rows[0]["source_files"] == ["right.py", "left.py"]
+    assert len(direction_reads) == 2
