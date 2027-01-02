@@ -3027,9 +3027,9 @@ def sweep_stranded_stubs(
     to it now names the resolved definition, and the dedupe step removes the
     superseded edge, leaving the stub at degree 0.
 
-    Only sourceless ``file_type == "code"`` nodes go, and never a hyperedge
-    member (its membership is out of band, not an edge). Mutates *nodes* and
-    returns the ids it dropped.
+    Only sourceless ``file_type == "code"`` nodes that carry the AST tier marker
+    go, and never a hyperedge member (its membership is out of band, not an
+    edge). Mutates *nodes* and returns the ids it dropped.
     """
     live = {
         nid
