@@ -627,6 +627,87 @@ def test_claude_install_registers_claude_md(tmp_path):
     assert (tmp_path / ".claude" / "CLAUDE.md").exists()
 
 
+@pytest.mark.parametrize("argv", [
+    ["graphify", "install", "--skill-only"],
+    ["graphify", "claude", "install", "--skill-only"],
+])
+def test_skill_only_global_install_preserves_managed_claude_md(tmp_path, monkeypatch, argv):
+    from graphify.__main__ import main
+
+    home = tmp_path / "home"
+    home.mkdir()
+    config = tmp_path / "claude-config"
+    config.mkdir()
+    managed = config / "CLAUDE.md"
+    original = "# Managed instructions\nDo not edit.\n"
+    managed.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with patch("graphify.__main__.Path.home", return_value=home):
+        main()
+
+    assert (config / "skills" / "graphify" / "SKILL.md").exists()
+    assert managed.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("argv", [
+    ["graphify", "install", "--project", "--skill-only"],
+    ["graphify", "claude", "install", "--project", "--skill-only"],
+])
+def test_skill_only_project_install_preserves_managed_claude_md(tmp_path, monkeypatch, argv):
+    from graphify.__main__ import main
+
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    managed = project / "CLAUDE.md"
+    original = "# Managed project instructions\nDo not edit.\n"
+    managed.write_text(original, encoding="utf-8")
+    agents = project / "AGENTS.md"
+    agents_original = "# Managed agent instructions\nDo not edit.\n"
+    agents.write_text(agents_original, encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with patch("graphify.__main__.Path.home", return_value=home):
+        main()
+
+    assert (project / ".claude" / "skills" / "graphify" / "SKILL.md").exists()
+    assert managed.read_text(encoding="utf-8") == original
+    assert agents.read_text(encoding="utf-8") == agents_original
+    assert not (project / ".claude" / "CLAUDE.md").exists()
+    assert not (project / ".claude" / "settings.json").exists()
+
+
+@pytest.mark.parametrize("argv,error", [
+    (["graphify", "install", "--platform", "codex", "--skill-only"], "only for Claude Code"),
+    (["graphify", "install", "--project", "--platform", "codex", "--skill-only"], "only for Claude Code"),
+    (["graphify", "install", "--project", "--strict", "--skill-only"], "requires Claude Code hooks"),
+])
+def test_skill_only_invalid_options_have_no_install_side_effects(
+    tmp_path, monkeypatch, capsys, argv, error
+):
+    from graphify.__main__ import main
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", argv)
+    with patch("graphify.__main__.Path.home", return_value=home):
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+    assert exc.value.code == 1
+    assert error in capsys.readouterr().err
+    assert not (tmp_path / ".claude").exists()
+    assert not (tmp_path / ".codex").exists()
+    assert not (home / ".claude").exists()
+    assert not (home / ".codex").exists()
+
+
 def test_codex_install_does_not_write_claude_md(tmp_path):
     _install(tmp_path, "codex")
     assert not (tmp_path / ".claude" / "CLAUDE.md").exists()

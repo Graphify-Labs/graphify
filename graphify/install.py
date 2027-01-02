@@ -1064,9 +1064,18 @@ def _print_banner() -> None:
         print("\n" + "\n".join(lines) + "\n")
     except Exception:
         pass
-def install(platform: str = "claude", *, project: bool = False, project_dir: Path | None = None) -> None:
+def install(
+    platform: str = "claude",
+    *,
+    project: bool = False,
+    project_dir: Path | None = None,
+    skill_only: bool = False,
+) -> None:
     _print_banner()
     platform = _canonical_platform(platform)
+    if skill_only and platform not in ("claude", "windows"):
+        print("error: --skill-only is supported only for Claude Code", file=sys.stderr)
+        sys.exit(1)
     if platform == "gemini":
         gemini_install(project_dir=project_dir, project=project)
         return
@@ -1101,7 +1110,7 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
         shutil.copy(command_src, command_dst)
         print(f"  command installed ->  {command_dst}")
 
-    if cfg["claude_md"]:
+    if cfg["claude_md"] and not skill_only:
         # Register in the matching Claude Code scope. Honor CLAUDE_CONFIG_DIR
         # for the global (non-project) case, same as _platform_skill_destination
         # does for the skill copy path (#527) -- this always-on registration
@@ -1148,8 +1157,9 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
     print()
 def _print_install_usage() -> None:
     platforms = ", ".join([*_PLATFORM_CONFIG, "gemini", "cursor"])
-    print("Usage: graphify install [--project] [--strict] [--platform P|P]")
+    print("Usage: graphify install [--project] [--strict] [--skill-only] [--platform P|P]")
     print(f"Platforms: {platforms}")
+    print("  --skill-only  install only the Claude Code skill, without instruction files or hooks")
     print("  --strict  block the first raw Read or dedicated Grep per session "
           "unless recently oriented with `graphify query` "
           "(Claude Code project hooks only; needs --project; Bash/Glob stay advisory)")
@@ -2198,11 +2208,26 @@ def _agents_platform_uninstall(project_dir: Path | None = None) -> None:
     if removed:
         print("skill removed")
     _agents_uninstall(project_dir or Path("."), platform="agents")
-def _project_install(platform_name: str, project_dir: Path | None = None, strict: bool = False) -> None:
+def _project_install(
+    platform_name: str,
+    project_dir: Path | None = None,
+    strict: bool = False,
+    *,
+    skill_only: bool = False,
+) -> None:
     """Install platform skill/config files in the current project."""
     project_dir = project_dir or Path(".")
     platform_name = _canonical_platform(platform_name)
+    if skill_only and platform_name not in ("claude", "windows"):
+        print("error: --skill-only is supported only for Claude Code", file=sys.stderr)
+        sys.exit(1)
+    if skill_only and strict:
+        print("error: --strict requires Claude Code hooks; omit --skill-only", file=sys.stderr)
+        sys.exit(1)
     if platform_name in ("claude", "windows"):
+        if skill_only:
+            install(platform=platform_name, project=True, project_dir=project_dir, skill_only=True)
+            return
         # Section first: the registration install() writes would otherwise be an
         # existing .claude/CLAUDE.md that claude_install then picks over CLAUDE.md.
         target = claude_install(project_dir, strict=strict, project=True)
@@ -2813,6 +2838,7 @@ def dispatch_install_cli(cmd: str) -> bool:
         selected_platform: str | None = None
         project_scope = False
         strict = False
+        skill_only = False
         args = sys.argv[2:]
         i = 0
         while i < len(args):
@@ -2825,6 +2851,9 @@ def dispatch_install_cli(cmd: str) -> bool:
                 i += 1
             elif arg == "--strict":
                 strict = True
+                i += 1
+            elif arg == "--skill-only":
+                skill_only = True
                 i += 1
             elif arg.startswith("--platform="):
                 candidate = arg.split("=", 1)[1]
@@ -2853,8 +2882,11 @@ def dispatch_install_cli(cmd: str) -> bool:
                 selected_platform = arg
                 i += 1
         chosen_platform = selected_platform or default_platform
+        if skill_only and strict:
+            print("error: --strict requires Claude Code hooks; omit --skill-only", file=sys.stderr)
+            sys.exit(1)
         if project_scope:
-            _project_install(chosen_platform, Path("."), strict=strict)
+            _project_install(chosen_platform, Path("."), strict=strict, skill_only=skill_only)
         else:
             if strict:
                 print(
@@ -2862,7 +2894,7 @@ def dispatch_install_cli(cmd: str) -> bool:
                     "`graphify install --project --strict` or `graphify claude install --strict`.",
                     file=sys.stderr,
                 )
-            install(platform=chosen_platform)
+            install(platform=chosen_platform, skill_only=skill_only)
     elif cmd == "uninstall":
         args = sys.argv[2:]
         purge = "--purge" in args
@@ -2899,8 +2931,14 @@ def dispatch_install_cli(cmd: str) -> bool:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         if subcmd == "install":
             _strict = "--strict" in sys.argv[3:]
+            _skill_only = "--skill-only" in sys.argv[3:]
+            if _skill_only and _strict:
+                print("error: --strict requires Claude Code hooks; omit --skill-only", file=sys.stderr)
+                sys.exit(1)
             if "--project" in sys.argv[3:]:
-                _project_install("claude", Path("."), strict=_strict)
+                _project_install("claude", Path("."), strict=_strict, skill_only=_skill_only)
+            elif _skill_only:
+                install(platform="claude", skill_only=True)
             else:
                 claude_install(strict=_strict)
         elif subcmd == "uninstall":
