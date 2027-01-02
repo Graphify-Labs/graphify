@@ -435,8 +435,12 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
                 resolved.relative_to(root)
             except ValueError:
                 rooted = Path(os.path.normpath(str(root / target.lstrip("/"))))
-                if rooted.is_file() or not resolved.is_file():
-                    resolved = rooted
+                try:
+                    rooted.relative_to(root)
+                except ValueError:
+                    # `[x](/../outside.md)` climbs out of the corpus.
+                    return None
+                resolved = rooted
     if wikilink and not Path(target).is_absolute():
         try:
             missing = not resolved.is_file()
