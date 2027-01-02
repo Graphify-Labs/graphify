@@ -424,6 +424,19 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
     if not candidate.is_absolute():
         candidate = source_dir / candidate
     resolved = Path(os.path.normpath(str(candidate)))
+    if target.startswith("/") and not target.startswith("//"):
+        # A leading slash is written relative to the repository or docs-site
+        # root, not the host filesystem root (#5672). An absolute path that
+        # already lands inside the corpus keeps its meaning.
+        scan_root = _active_scan_root()
+        if scan_root is not None:
+            root = Path(os.path.normpath(str(scan_root)))
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                rooted = Path(os.path.normpath(str(root / target.lstrip("/"))))
+                if rooted.is_file() or not resolved.is_file():
+                    resolved = rooted
     if wikilink and not Path(target).is_absolute():
         try:
             missing = not resolved.is_file()
