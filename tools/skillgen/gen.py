@@ -1462,6 +1462,27 @@ def _is_when_to_build_guidance_line(line: str) -> bool:
     }
 
 
+def _is_devin_chunk_density_fix_line(line: str) -> bool:
+    """Whether a line is part of the devin Step B1 content-bounded chunking fix (#2839).
+
+    The devin monolith split extraction chunks by file count alone (20-25 files),
+    the same gap core.md had before #2225: a chunk of dense narrative files blows
+    the subagent's output-token ceiling even at a normal file count, and a
+    narrow-attention skim of the densest file in the chunk can return zero nodes.
+    Core.md was already fixed to bound chunks by total lines as well as file
+    count; this brings devin's Step B1 into line with the same two sentences,
+    since devin dispatches the same Agent tool subagents and is exposed to the
+    identical failure mode. The old file-count-only sentence is removed, the new
+    bounded sentence plus its explanatory paragraph are added.
+    """
+    stripped = line.strip()
+    return (
+        stripped == "Load files from `graphify-out/.graphify_uncached.txt`. Split into chunks of 20-25 files each. Each image gets its own chunk (vision needs separate context). When splitting, group files from the same directory together so related artifacts land in the same chunk and cross-file relationships are more likely to be extracted."
+        or stripped == "Load files from `graphify-out/.graphify_uncached.txt`. Split into chunks bounded by BOTH limits: at most 20-25 files AND at most ~6000 total lines per chunk. A text file longer than 2000 lines gets a chunk to itself - that is past the Read tool's single-call cap, so sharing a chunk with other files guarantees it is only partly read. Each image gets its own chunk (vision needs separate context). When splitting, group files from the same directory together so related artifacts land in the same chunk and cross-file relationships are more likely to be extracted."
+        or stripped == "Both bounds matter. The line bound is not only about the 2000-line Read cap: a subagent holding 25 files splits its attention across all of them and skims the dense ones, and a 590-line plan can come back with zero nodes that way. Bounding content as well as file count is what keeps a chunk's coverage honest (#2225)."
+    )
+
+
 def _is_hub_bypass_check_fix_line(line: str) -> bool:
     """Whether a line is the aider/devin hub bypass check paragraph (#4426).
 
@@ -1575,6 +1596,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_when_to_build_guidance_line,
     _is_hub_bypass_check_fix_line,
     _is_get_section_tool_line,
+    _is_devin_chunk_density_fix_line,
 )
 
 
