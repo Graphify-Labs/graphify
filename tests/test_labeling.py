@@ -1062,6 +1062,51 @@ def test_label_cli_drops_sentinel_and_bare_key_echoes(tmp_path, monkeypatch):
     assert labels["7"] == "ShippingService"             # bare-key echo dropped -> hub label
 
 
+def test_cluster_only_drops_label_on_near_total_swap_with_no_sig_and_same_count(
+    tmp_path, monkeypatch
+):
+    """#2542: with no .sig sidecar, an unchanged community count must not be
+    trusted as proof the membership did not change. remap_communities_to_previous
+    matches new cids to old ones by greedy overlap; a community that is mostly
+    new nodes can still end up assigned to an old id through a weak, non
+    majority overlap while the total community count stays the same. That must
+    fall back to the deterministic hub label, exactly as it already does when
+    the count visibly changes."""
+    cli = _patch_cluster_only_reuse(monkeypatch)
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    _auth_billing_graph(out)
+    # #2542's own graph also carries five brand new, never-clustered nodes
+    # (c1..c5) so the mostly-new community has somewhere real to draw members
+    # from; a_new from _auth_billing_graph plays no part here.
+    graph = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    graph["nodes"].extend({"id": f"c{i}", "label": f"c{i}"} for i in range(1, 6))
+    (out / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    labels_path = out / ".graphify_labels.json"
+    labels_path.write_text(
+        json.dumps({"0": "Auth Engine", "1": "Billing Desk"}), encoding="utf-8"
+    )
+    # Deliberately no .graphify_labels.json.sig — predates the sig mechanism,
+    # or was left behind by a hand edit to the labels file.
+
+    def _cluster_mostly_new(G, *args, **kwargs):
+        return {
+            # Only a1 overlaps the old 4 member auth community; the other 5
+            # members are brand new nodes. No majority overlap either way.
+            0: ["a1", "c1", "c2", "c3", "c4", "c5"],
+            # Exact match to the old billing community; must keep its label.
+            1: ["b1", "b2", "b3", "b4"],
+        }
+
+    monkeypatch.setattr("graphify.cluster.cluster", _cluster_mostly_new)
+    monkeypatch.setattr(sys, "argv", ["graphify", "cluster-only", str(tmp_path), "--no-viz"])
+    cli.main()
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    assert labels["0"] != "Auth Engine"  # stale label must not survive the swap
+    assert labels["1"] == "Billing Desk"  # exact-overlap community keeps its name
+
+
 def test_label_still_applies_index_matches_scan():
     """The precomputed membership index gives the same verdict as the scan."""
     import random
