@@ -503,14 +503,22 @@ def label_communities_by_hub(
     Used as the default (no-backend) labeler; an LLM naming pass, when configured,
     overrides these with richer names.
     """
+    from graphify.analyze import _BUILTIN_NOISE_LABELS
+
     labels: dict[int, str] = {}
     for cid, members in communities.items():
         present = [n for n in members if n in G]
         if not present:
             labels[cid] = f"Community {cid}"
             continue
+        # A builtin/stdlib reference (e.g. "json", "re") often has the highest
+        # degree in a small community purely from fan-in, which makes a poor
+        # community name (#6507). Prefer a non-noise member when one exists;
+        # fall back to the noise member only if every present member is noise.
+        non_noise = [n for n in present if G.nodes[n].get("label", "") not in _BUILTIN_NOISE_LABELS]
+        candidates = non_noise or present
         # highest degree wins; ties broken by node id (ascending) for determinism
-        hub = min(present, key=lambda n: (-G.degree(n), str(n)))
+        hub = min(candidates, key=lambda n: (-G.degree(n), str(n)))
         name = str(G.nodes[hub].get("label") or hub).strip()
         if name.endswith("()"):
             name = name[:-2]

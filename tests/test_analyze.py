@@ -61,6 +61,34 @@ def test_surprising_connections_excludes_concept_nodes():
     assert "Abstract Concept" not in labels
 
 
+def test_surprising_connections_excludes_builtin_noise_labels():
+    """A builtin/stdlib labeled node (#6507: json, argparse, subprocess, ...)
+    must not appear as a surprising connection even when it otherwise looks
+    like a genuine cross-file call to a real entity."""
+    G = nx.DiGraph()
+    G.add_node("caller_a", label="caller_a()", source_file="pkg/a.py", file_type="code")
+    G.add_node("caller_b", label="caller_b()", source_file="pkg/b.py", file_type="code")
+    G.add_node("real_helper", label="real_helper()", source_file="pkg/c.py", file_type="code")
+    G.add_node("json_mod", label="json", source_file="pkg/b.py", file_type="code")
+    G.add_node("argparse_mod", label="argparse", source_file="pkg/a.py", file_type="code")
+    # keep every caller at degree >= 2 so the file/method-stub heuristic in
+    # _is_file_node doesn't independently exclude them for an unrelated reason
+    G.add_edge("caller_a", "real_helper", relation="calls", confidence="EXTRACTED",
+               source_file="pkg/a.py", weight=1.0)
+    G.add_edge("caller_a", "argparse_mod", relation="calls", confidence="EXTRACTED",
+               source_file="pkg/a.py", weight=1.0)
+    G.add_edge("caller_b", "real_helper", relation="calls", confidence="EXTRACTED",
+               source_file="pkg/b.py", weight=1.0)
+    G.add_edge("caller_b", "json_mod", relation="calls", confidence="EXTRACTED",
+               source_file="pkg/b.py", weight=1.0)
+    communities = {0: list(G.nodes())}
+    surprises = surprising_connections(G, communities, top_n=10)
+    targets = {s["target"] for s in surprises}
+    assert "json" not in targets
+    assert "argparse" not in targets
+    assert "real_helper()" in targets
+
+
 def test_surprising_connections_single_file_uses_community_bridges():
     """Single-file graph: should return cross-community edges, not empty list."""
     G = nx.Graph()
