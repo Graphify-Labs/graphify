@@ -212,3 +212,93 @@ def test_pruned_node_count_ignores_a_stub_created_this_run(tmp_path):
     assert "gone" not in G
     assert "fresh_stub" not in G
     assert G.graph.get("_pruned_node_count") == 1
+
+
+def _shared_module_extractions():
+    """Two files that each emit the same external-module node id, as two
+    files with `import('pkg')` do. Compressing those records merges nothing."""
+    module = {"id": "ref_pkg", "label": "pkg", "file_type": "code"}
+    return [
+        {"nodes": [{"id": "a", "label": "a.ts", "file_type": "code", "source_file": "a.ts"},
+                   dict(module)],
+         "edges": [], "hyperedges": []},
+        {"nodes": [{"id": "b", "label": "b.ts", "file_type": "code", "source_file": "b.ts"},
+                   dict(module)],
+         "edges": [], "hyperedges": []},
+    ]
+
+
+def test_same_id_records_are_not_counted_as_a_dedup_merge():
+    """The counter arms the extract guard, so it must count ids dedup merged
+    away, not records that shared one id to begin with (#5975)."""
+    from graphify.build import build, take_shrink_accounting
+
+    G = build(_shared_module_extractions())
+    assert sorted(G.nodes) == ["a", "b", "ref_pkg"]
+    assert take_shrink_accounting(G)[0] == 0
+
+
+def test_two_ids_merged_into_one_are_still_counted(tmp_path):
+    from graphify.build import build, take_shrink_accounting
+
+    G = build([{"nodes": _notes(tmp_path), "edges": [], "hyperedges": []}])
+    assert take_shrink_accounting(G)[0] == 1
+
+
+def test_incremental_extract_writes_when_a_changed_file_lost_a_symbol(tmp_path):
+    """#5975: two changed files import the same package and a third lost a
+    function. Nothing was merged away, so the smaller graph must be written."""
+    pytest.importorskip("tree_sitter_typescript")
+    import subprocess
+    import sys
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "u1.ts").write_text(
+        "export async function load1() { return await import('woodaxe'); }\n", encoding="utf-8")
+    (src / "u2.ts").write_text(
+        "export async function load2() { return await import('woodaxe'); }\n", encoding="utf-8")
+    (src / "c.ts").write_text(
+        "export function keep() { return 1; }\nexport function drop() { return 2; }\n",
+        encoding="utf-8")
+
+    def extract():
+        return subprocess.run(
+            [sys.executable, "-m", "graphify", "extract", ".", "--code-only"],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+
+    graph_path = tmp_path / "graphify-out" / "graph.json"
+    assert extract().returncode == 0
+    assert any("drop" in i for i in _node_ids(graph_path))
+
+    (src / "c.ts").write_text("export function keep() { return 1; }\n", encoding="utf-8")
+    for name in ("u1.ts", "u2.ts"):
+        with (src / name).open("a", encoding="utf-8") as fh:
+            fh.write("// touched\n")
+    second = extract()
+    assert second.returncode == 0, second.stderr
+    assert not any("drop" in i for i in _node_ids(graph_path))
+
+
+def _colliding_docs(corpus):
+    """Two documents in different folders whose semantic nodes share a bare
+    id. Dedup renames them apart (a_x, b_x); it merges neither away."""
+    for folder in ("a", "b"):
+        (corpus / folder).mkdir(exist_ok=True)
+        (corpus / folder / "x.md").write_text("# X\n", encoding="utf-8")
+    return [
+        {"id": "x", "label": "X", "file_type": "document",
+         "source_file": str(corpus / folder / "x.md"), "source_location": "L1",
+         "_origin": "semantic"}
+        for folder in ("a", "b")
+    ]
+
+
+def test_a_collision_rename_is_not_counted_as_a_dedup_merge(tmp_path):
+    from graphify.build import build, take_shrink_accounting
+
+    G = build([{"nodes": [n], "edges": [], "hyperedges": []}
+               for n in _colliding_docs(tmp_path)], root=str(tmp_path))
+    assert sorted(G.nodes) == ["a_x", "b_x"]
+    assert take_shrink_accounting(G)[0] == 0
