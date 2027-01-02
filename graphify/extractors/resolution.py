@@ -4144,6 +4144,8 @@ def _python_eager_calls(nodes, source: bytes):
                 pending.append(left)  # The right operand can be short-circuited.
         elif node.type == "if_statement":
             condition = node.child_by_field_name("condition")
+            if condition is not None:
+                pending.append(condition)
             while (condition is not None and condition.type == "parenthesized_expression"
                    and condition.named_child_count == 1):
                 condition = condition.named_children[0]

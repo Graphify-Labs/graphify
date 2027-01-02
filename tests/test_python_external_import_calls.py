@@ -150,6 +150,10 @@ def test_python_call_through_plain_module_reexport(tmp_path: Path, app_source: s
     ("def start(): return target()\nfrom bridge import target\nstart()\n", True),
     ("def start(): return target()\ncallback = start\nfrom bridge import target\n", True),
     ("def start(): return target()\nif flag: start()\nfrom bridge import target\n", True),
+    ("def start(): return target()\nif start(): pass\nfrom bridge import target\n", False),
+    ("def start(): return target()\nif (start() and False): pass\nfrom bridge import target\n", False),
+    ("def start(): return target()\nif False and start(): pass\nfrom bridge import target\n", True),
+    ("def start(): return target()\nfrom bridge import target\nif start(): pass\n", True),
     ("def start(): return target()\nFalse and start()\nfrom bridge import target\n", True),
     ("def start():\n    if flag: return 0\n    return target()\nstart()\nfrom bridge import target\n", True),
     ("def start(): return target()\ntry: start()\nexcept NameError: pass\nfrom bridge import target\nstart()\n", True),
@@ -162,7 +166,8 @@ def test_python_call_through_plain_module_reexport(tmp_path: Path, app_source: s
     "eager-call", "eager-assignment", "eager-alias", "unreachable-later-call", "eager-argument",
     "qualified-call-argument", "list-display", "eager-boolean-operand", "same-line-import",
     "straight-line-body", "eager-default", "eager-decorator", "invoke-after-import",
-    "deferred-reference", "conditional-invocation", "short-circuit", "conditional-body",
+    "deferred-reference", "conditional-invocation", "eager-if-condition", "eager-if-left-operand",
+    "short-circuited-if-condition", "if-condition-after-import", "short-circuit", "conditional-body",
     "caught-invocation", "caught-body", "async", "generator", "prior-binding", "binding-in-argument",
 ])
 def test_plain_module_reexport_respects_eager_invocation(tmp_path: Path, source: str, resolves: bool) -> None:
