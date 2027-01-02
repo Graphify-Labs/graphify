@@ -620,7 +620,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".zig": "zig", ".ex": "elixir", ".exs": "elixir", ".jl": "julia",
     ".dart": "dart", ".sql": "sql",
     ".gd": "gdscript", ".tscn": "gdscript", ".tres": "gdscript", ".godot": "gdscript",
-    ".sh": "shell", ".bash": "shell",
+    ".sh": "shell", ".bash": "shell", ".zsh": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
 }
 
