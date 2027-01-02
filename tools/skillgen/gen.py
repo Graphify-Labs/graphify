@@ -1437,6 +1437,61 @@ def _is_update_detect_populate_fix_line(line: str) -> bool:
     )
 
 
+_COST_LEDGER_LOCK_FIX_OLD_LINES = frozenset({
+    "cost_path = Path('graphify-out/cost.json')",
+    "if cost_path.exists():",
+    "cost = json.loads(cost_path.read_text())",
+    "cost = {'runs': [], 'total_input_tokens': 0, 'total_output_tokens': 0}",
+    "cost['runs'].append({",
+    "'date': datetime.now(timezone.utc).isoformat(),",
+    "'input_tokens': input_tok,",
+    "'output_tokens': output_tok,",
+    "'files': detect.get('total_files', 0),",
+    "})",
+    "cost['total_input_tokens'] += input_tok",
+    "cost['total_output_tokens'] += output_tok",
+    "cost_path.write_text(json.dumps(cost, indent=2))",
+})
+
+_COST_LEDGER_LOCK_FIX_NEW_LINES = frozenset({
+    "# record_run_cost is the one writer of graphify-out/cost.json (the CLI's own",
+    "# extract path calls the same function), serialized by a sidecar lock so a",
+    "# skill run finishing close to another run cannot clobber its entry (#5915).",
+    "from graphify.report import record_run_cost",
+    "cost = record_run_cost(Path('graphify-out'), input_tok, output_tok, detect.get('total_files', 0)) or {'runs': [], 'total_input_tokens': 0, 'total_output_tokens': 0}",
+})
+
+
+def _is_cost_ledger_lock_fix_removed_line(line: str) -> bool:
+    """Whether a removed line is the pre fix #5915 unlocked cost.json writer.
+
+    cost.json had two independent writers, the CLI and this snippet, each
+    doing its own unlocked read modify write, so two runs finishing close
+    together could silently clobber each other's entry.
+
+    This predicate and _is_cost_ledger_lock_fix_added_line are split by
+    direction on purpose: a line is sanctioned as removed only when it is
+    this OLD inline block, and sanctioned as added only when it is the NEW
+    single call site checked by the other predicate. A single predicate
+    covering both forms would also sanction a future diff going the other
+    way (a regression that brings back the inline block and drops the call),
+    which would defeat the guard this fix exists to add.
+    """
+    return line.strip() in _COST_LEDGER_LOCK_FIX_OLD_LINES
+
+
+def _is_cost_ledger_lock_fix_added_line(line: str) -> bool:
+    """Whether an added line is the post fix #5915 record_run_cost call site.
+
+    The snippet now calls `graphify.report.record_run_cost`, the function the
+    CLI's own helper delegates to, whose read modify write is serialized by a
+    sidecar lock. See _is_cost_ledger_lock_fix_removed_line for why the old
+    and new forms are checked by two direction scoped predicates instead of
+    one.
+    """
+    return line.strip() in _COST_LEDGER_LOCK_FIX_NEW_LINES
+
+
 def _is_skip_steps_clarification_line(line: str) -> bool:
     """Whether a line is part of the #4061 fast-path clarification.
 
@@ -1577,10 +1632,36 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_get_section_tool_line,
 )
 
+# Predicates that must sanction only one direction of the multiset diff: a
+# line sanctioned as removed here must not also be sanctioned as added, and
+# vice versa, otherwise a regression that reintroduces the old, wrong form
+# would slip past the round trip guard unnoticed. Most change classes above
+# do not need this split because their old and new text never collide across
+# directions; add a predicate here only when that assumption would otherwise
+# be violated (see _is_cost_ledger_lock_fix_removed_line for why #5915
+# needed it).
+_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS = (
+    _is_cost_ledger_lock_fix_removed_line,
+)
+_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS = (
+    _is_cost_ledger_lock_fix_added_line,
+)
 
-def _is_sanctioned_monolith_diff(line: str) -> bool:
-    """Whether a single added/removed monolith line is an allowed change."""
-    return not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS)
+
+def _is_sanctioned_monolith_diff(line: str, *, added: bool) -> bool:
+    """Whether a single added/removed monolith line is an allowed change.
+
+    ``added`` says which side of the multiset diff ``line`` came from, so a
+    direction scoped predicate (see ``_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS``/
+    ``_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS``) only sanctions it on its own
+    side.
+    """
+    if not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS):
+        return True
+    direction_preds = (
+        _SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS if added else _SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS
+    )
+    return any(pred(line) for pred in direction_preds)
 
 
 def monolith_roundtrip(platform: Platform) -> list[str]:
@@ -1593,7 +1674,8 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     unification, the unified frontmatter description, the chunk-cleanup rewrite
     (#1172), the four #1392 runbook fixes (directed propagation, content-only
     semantic scope, stale-cache unlink, and the zero-node/shrink-guard ordering),
-    semantic-cache source scoping (#1757), and the hub bypass check (#4426).
+    semantic-cache source scoping (#1757), the hub bypass check (#4426), and the
+    cost ledger lock fix (#5915).
 
     The comparison is a multiset diff, not a positional zip: a line whose text is
     unchanged but merely *moved* (the report-write line shifted below ``to_json``
@@ -1617,8 +1699,14 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
-        if _is_sanctioned_monolith_diff(line):
+    for line in added.elements():
+        if _is_sanctioned_monolith_diff(line, added=True):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
+        if _is_sanctioned_monolith_diff(line, added=False):
             continue
         problems.append(
             f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
