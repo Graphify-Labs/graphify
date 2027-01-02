@@ -439,7 +439,8 @@ def extract_bash_source(
     # it produced an edge before — the orchestrator looked disconnected from
     # every stage it runs.
     _SCRIPT_INVOKERS = frozenset({"python", "python3", "python2", "node", "nodejs", "ruby", "perl"})
-    _INVOKABLE_SCRIPT_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".sh")
+    _SHELL_SCRIPT_EXTENSIONS = (".sh", ".bash", ".zsh")
+    _INVOKABLE_SCRIPT_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".rb", ".pl", *_SHELL_SCRIPT_EXTENSIONS)
     # Parent node types that mean a contained command is part of a substitution
     # or expansion, not a real function call. Token-level filtering misses
     # these because `$(build)` exposes `build` as a child command whose name
@@ -511,11 +512,11 @@ def extract_bash_source(
                     if tracked is None or offset >= operand.start_byte or ".." in match[3].split("/"):
                         return None
                     base, raw = tracked, match[3]
-                elif not runner and word.startswith("$") and word.endswith(".sh"):
+                elif not runner and word.startswith("$") and word.endswith(_SHELL_SCRIPT_EXTENSIONS):
                     raw = _bash_source_suffix(word)  # Legacy script-dir guess for direct runs.
         if not raw:
             return None
-        if not raw.endswith(".sh"):
+        if not raw.endswith(_SHELL_SCRIPT_EXTENSIONS):
             # A bare command is looked up on PATH. Only inspect extensionless
             # path operands, after applying the same scan-root gate as .sh files.
             if Path(raw).suffix or raw.startswith("-") or "/" not in word:
@@ -523,7 +524,7 @@ def extract_bash_source(
         resolved = _resolve_safe(base / raw, scan_root)
         if resolved is None or not resolved.is_file():
             return None
-        if not raw.endswith(".sh") and _shebang_interpreter(resolved) not in {"bash", "sh"}:
+        if not raw.endswith(_SHELL_SCRIPT_EXTENSIONS) and _shebang_interpreter(resolved) not in {"bash", "sh", "zsh"}:
             return None
         return resolved
 
@@ -958,7 +959,7 @@ def extract_bash_source(
                                     pass
                             caller_nid = entry_nid if parent_nid == file_nid else parent_nid
                             tgt_nid = _make_id(str(target_path))
-                            if resolved.suffix == ".sh":
+                            if resolved.suffix in _SHELL_SCRIPT_EXTENSIONS:
                                 tgt_nid += "__entry"
                             add_edge(caller_nid, tgt_nid, "invokes",
                                      line_of(node.start_point[0]),
