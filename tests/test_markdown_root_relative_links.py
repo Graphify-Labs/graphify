@@ -47,3 +47,20 @@ def test_absolute_path_inside_the_corpus_keeps_its_meaning(tmp_path):
         "docs/guide.md": "# guide\n",
     })
     assert ("readme", "docs_guide") in edges
+
+
+def test_leading_slash_link_stays_under_the_scan_root(tmp_path, monkeypatch):
+    """An existing host file outside the corpus must not win over the scan root."""
+    from graphify.extractors import markdown as md
+
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    outside = tmp_path / "outside.md"
+    outside.write_text("# outside\n", encoding="utf-8")
+    monkeypatch.setattr(md, "_active_scan_root", lambda: repo)
+
+    resolved = md._resolve_markdown_link(str(outside), repo / "docs")
+    assert resolved is not None
+    assert repo in resolved.parents, resolved
+
+    assert md._resolve_markdown_link("/../outside.md", repo / "docs") is None
