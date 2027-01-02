@@ -2021,6 +2021,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             # build host's layout into graph.json and MCP get_node (#3223).
             if "definition_file" in node:
                 node["definition_file"] = _norm_source_file(node["definition_file"], _root)
+            _meta = node.get("metadata")
+            if isinstance(_meta, dict):
+                for _site in _meta.get("definition_sites") or []:
+                    if isinstance(_site, dict) and _site.get("source_file"):
+                        _site["source_file"] = _norm_source_file(_site["source_file"], _root)
         G.add_node(node["id"], **{k: v for k, v in node.items() if k != "id"})
     node_set = set(G.nodes())
 
@@ -2742,6 +2747,11 @@ def build(
                     n["source_file"] = _norm_source_file(n["source_file"], _root)
                 if "definition_file" in n:
                     n["definition_file"] = _norm_source_file(n["definition_file"], _root)
+                _meta = n.get("metadata")
+                if isinstance(_meta, dict):
+                    for _site in _meta.get("definition_sites") or []:
+                        if isinstance(_site, dict) and _site.get("source_file"):
+                            _site["source_file"] = _norm_source_file(_site["source_file"], _root)
         _before_dedup = len(combined["nodes"])
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},

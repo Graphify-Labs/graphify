@@ -5404,13 +5404,17 @@ def _merge_decl_def_classes(
     This pass runs BEFORE disambiguation and collapses each such id-collision to
     ONE node — the header (declaration) variant, consistent with the #1475
     header_remaps direction — so disambiguation sees a single source_file per id
-    and leaves it alone, and the downstream resolvers see ONE definition. Because
-    the colliding nodes already share an id, no edge re-pointing is needed: every
-    edge that referenced the impl symbol already points at the surviving id. We
-    only drop the redundant duplicate node and prefer the header's label — but
-    the dropped impl node's provenance is preserved on the survivor as
-    ``definition_file`` / ``definition_location``, so the definition site is
-    still reachable from the merged node.
+    and leaves it alone, and the downstream resolvers see ONE definition. The
+    colliding nodes normally share an id, so no edge re-pointing is needed: every
+    edge that referenced the impl symbol already points at the surviving id. An
+    ObjC class salted apart from a same-named protocol in its own file carries a
+    different id from its sibling-file counterpart, so its edges are re-pointed
+    to the surviving id. We only drop the redundant duplicate node and prefer the
+    header's label — but the dropped impl node's provenance is preserved on the
+    survivor as ``definition_file`` / ``definition_location``, so the definition
+    site is still reachable from the merged node. When several impl files fold
+    into one keeper (an ObjC class whose members span categories), every impl
+    site is recorded in ``metadata["definition_sites"]``.
 
     GOD-NODE GUARDS (false merges are the main risk):
 
@@ -5432,6 +5436,8 @@ def _merge_decl_def_classes(
     id-collision across the same sibling file set and collapses by the same rule.
     """
     # Group every code node by id, recording the distinct source files involved.
+    # An ObjC class container salted apart from a same-named protocol in its own
+    # file records the plain id as its base, so sibling files still fold together.
     by_id: dict[str, list[dict]] = {}
     for n in all_nodes:
         if n.get("file_type") != "code":
@@ -5440,7 +5446,8 @@ def _merge_decl_def_classes(
         sf = str(n.get("source_file", ""))
         if not isinstance(nid, str) or not nid or not sf:
             continue
-        by_id.setdefault(nid, []).append(n)
+        key = n.get("_objc_class_base_id") or n.get("_objc_base_id") or nid
+        by_id.setdefault(key, []).append(n)
 
     # Actual C++ classes and their members need include/scope proof even when
     # sibling stems collide. Let disambiguation retain them before reconciliation.
@@ -5453,10 +5460,48 @@ def _merge_decl_def_classes(
             break
         cpp_separate.update(children)
 
+    # ObjC protocol and class names share one id namespace. When a group mixes
+    # both, their members (e.g. a protocol requirement and a class method with
+    # the same selector) are distinct entities too: record which source files
+    # belong to the protocol and to the class so member groups can be split the
+    # same way instead of folding across the two entities.
+    mixed_container_files: dict[str, tuple[set[str], set[str]]] = {}
+    for nid, group in by_id.items():
+        if len(group) < 2:
+            continue
+        protocol_files: set[str] = set()
+        class_files: set[str] = set()
+        for node in group:
+            label = str(node.get("label", ""))
+            if label.startswith("<") and label.endswith(">"):
+                protocol_files.add(str(node.get("source_file", "")))
+            else:
+                class_files.add(str(node.get("source_file", "")))
+        if protocol_files and class_files:
+            mixed_container_files[nid] = (protocol_files, class_files)
+
+    # The ObjC extractor marks each method node with the kind of container that
+    # declared it, so a class method in a file that also declares a same-named
+    # protocol is not mistaken for a protocol requirement (and vice versa).
+    member_kind: dict[tuple[str, str], str] = {}
+    for n in all_nodes:
+        nid = n.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        sf = str(n.get("source_file", ""))
+        if n.get("_objc_protocol_member"):
+            member_kind[(nid, sf)] = "protocol"
+        elif n.get("_objc_class_member"):
+            member_kind[(nid, sf)] = "class"
+
     # Identify, per surviving id, which node to keep (header preferred). We can't
     # mutate all_nodes mid-scan, so collect a set of node object ids to drop.
     drop_objs: set[int] = set()
     merged_ids: set[str] = set()
+    merged_files: dict[str, set[str]] = {}
+    id_remap: dict[tuple[str, str], str] = {}
+    dropped_remap: dict[str, str] = {}
+    conflicting_remaps: set[str] = set()
     for nid, group in by_id.items():
         if len(group) < 2:
             continue
@@ -5464,70 +5509,152 @@ def _merge_decl_def_classes(
             continue
         if any(record.get("zero_args") for n in group for record in n.get("_cpp_member_records", [])):
             continue
-        # The distinct source files of this collision must form a clean sibling
-        # header/impl set with exactly one header. Each file must parse as a
-        # header/impl file (others -> bail), share one directory + base stem.
-        sibling_keys: set[tuple[str, str]] = set()
-        headers: list[dict] = []
-        ok = True
-        for node in group:
-            sf = str(node.get("source_file", ""))
-            ds = _decldef_class_stem(sf)
-            if ds is None:
-                ok = False
-                break
-            sibling_keys.add(ds)
-            if Path(sf).suffix.lower() in _DECLDEF_HEADER_SUFFIXES:
-                headers.append(node)
-        if not ok:
-            continue
-        # All from one (dir, base_stem) sibling family. Pick the declaring header.
-        # Usually there is exactly one. An ObjC class whose members are split across
-        # categories has several (`Foo.h`, `Foo+Cat.h`) — fold those too, keeping the
-        # BASE header (the stem with no `+`), or the lowest-sorting category header
-        # when the base class lives outside the corpus (`NSString+Trim.h`). Two
-        # NON-category headers still bail to disambiguation, as before, so an
-        # unrelated `Foo.h` / `Foo.hpp` pair is untouched.
-        if len(sibling_keys) != 1 or not headers:
-            continue
-        if len(headers) == 1:
-            keeper = headers[0]
-        else:
-            base_headers = [h for h in headers if "+" not in _source_stem(h)]
-            if len(base_headers) > 1:
-                continue
-            keeper = base_headers[0] if base_headers else min(headers, key=_source_stem)
-        # The keeper is the DECLARATION, so without this the graph reports the
-        # header as the symbol's only location and the definition site — the file
-        # and line a reader actually wants — is discarded with the dropped node.
-        # Recorded as separate attributes: the survivor's id, label and
-        # source_file are untouched, so no existing graph is re-keyed, no edge
-        # moves, and the single-definition guarantee downstream resolvers rely on
-        # is unchanged. Chosen deterministically (lowest source_file, then
-        # location) so an ObjC class whose members are split across several
-        # category impls does not depend on node arrival order.
-        impls = sorted(
-            (n for n in group
-             if n is not keeper
-             and Path(str(n.get("source_file", ""))).suffix.lower()
-             in _DECLDEF_IMPL_SUFFIXES),
-            key=lambda n: (str(n.get("source_file", "")),
-                           str(n.get("source_location", ""))),
+        # ObjC keeps protocol and class names in separate namespaces, so a
+        # protocol node (`<Name>`) and a class node (`Name`) can share an id
+        # across a sibling .h/.m pair. They are distinct entities: never fold
+        # one into the other, but still merge same-kind declarations and
+        # definitions within each subset, leaving the cross-kind collision for
+        # disambiguation to split.
+        subsets: dict[object, list[dict]] = {}
+        owners = {
+            str(node.get("_objc_container_id"))
+            for node in group
+            if node.get("_objc_container_id") in mixed_container_files
+        }
+        container = next(iter(owners)) if len(owners) == 1 else None
+        protocol_files, class_files = (
+            mixed_container_files[container] if container is not None else (set(), set())
         )
-        if impls:
-            definition = impls[0]
-            if definition.get("source_file"):
-                keeper["definition_file"] = definition["source_file"]
-            if definition.get("source_location"):
-                keeper["definition_location"] = definition["source_location"]
-
         for node in group:
-            if node is not keeper:
-                drop_objs.add(id(node))
-                merged_ids.add(nid)
+            if node.get("_objc_protocol_member"):
+                key: object = "protocol"
+            elif node.get("_objc_class_member"):
+                key = "class"
+            elif container is not None:
+                sf = str(node.get("source_file", ""))
+                if sf in protocol_files:
+                    key = "protocol"
+                elif sf in class_files:
+                    key = "class"
+                else:
+                    key = "other"
+            else:
+                label = str(node.get("label", ""))
+                key = label.startswith("<") and label.endswith(">")
+            subsets.setdefault(key, []).append(node)
+        for subset in subsets.values():
+            if len(subset) < 2:
+                continue
+            # The distinct source files of this collision must form a clean sibling
+            # header/impl set with exactly one header. Each file must parse as a
+            # header/impl file (others -> bail), share one directory + base stem.
+            sibling_keys: set[tuple[str, str]] = set()
+            headers: list[dict] = []
+            ok = True
+            for node in subset:
+                sf = str(node.get("source_file", ""))
+                ds = _decldef_class_stem(sf)
+                if ds is None:
+                    ok = False
+                    break
+                sibling_keys.add(ds)
+                if Path(sf).suffix.lower() in _DECLDEF_HEADER_SUFFIXES:
+                    headers.append(node)
+            if not ok:
+                continue
+            # All from one (dir, base_stem) sibling family. Pick the declaring header.
+            # Usually there is exactly one. An ObjC class whose members are split across
+            # categories has several (`Foo.h`, `Foo+Cat.h`) — fold those too, keeping the
+            # BASE header (the stem with no `+`), or the lowest-sorting category header
+            # when the base class lives outside the corpus (`NSString+Trim.h`). Two
+            # NON-category headers still bail to disambiguation, as before, so an
+            # unrelated `Foo.h` / `Foo.hpp` pair is untouched.
+            if len(sibling_keys) != 1 or not headers:
+                continue
+            if len(headers) == 1:
+                keeper = headers[0]
+            else:
+                base_headers = [h for h in headers if "+" not in _source_stem(h)]
+                if len(base_headers) > 1:
+                    continue
+                keeper = base_headers[0] if base_headers else min(
+                    headers,
+                    key=lambda h: (_source_stem(h),
+                                   str(h.get("source_file", "")),
+                                   str(h.get("source_location", ""))),
+                )
+            # The keeper is the DECLARATION, so without this the graph reports the
+            # header as the symbol's only location and the definition site — the file
+            # and line a reader actually wants — is discarded with the dropped node.
+            # Recorded as separate attributes: the survivor's id, label and
+            # source_file are untouched, so no existing graph is re-keyed, no edge
+            # moves, and the single-definition guarantee downstream resolvers rely on
+            # is unchanged. Chosen deterministically (lowest source_file, then
+            # location) so an ObjC class whose members are split across several
+            # category impls does not depend on node arrival order.
+            impls = sorted(
+                (n for n in subset
+                 if n is not keeper
+                 and Path(str(n.get("source_file", ""))).suffix.lower()
+                 in _DECLDEF_IMPL_SUFFIXES),
+                key=lambda n: (str(n.get("source_file", "")),
+                               str(n.get("source_location", ""))),
+            )
+            if impls:
+                definition = impls[0]
+                if definition.get("source_file"):
+                    keeper["definition_file"] = definition["source_file"]
+                if definition.get("source_location"):
+                    keeper["definition_location"] = definition["source_location"]
+                # A class split across several category implementations keeps
+                # only one definition_file above; record every impl site so the
+                # other files and locations stay reachable (same record shape
+                # as cpp_declaration_sites).
+                sites = [
+                    {"source_file": str(n["source_file"]),
+                     "source_location": str(n.get("source_location", ""))}
+                    for n in impls if n.get("source_file")
+                ]
+                if sites:
+                    keeper.setdefault("metadata", {})["definition_sites"] = sites
+
+            subset_files = {str(n.get("source_file", "")) for n in subset}
+            keeper_id = str(keeper.get("id", ""))
+            for node in subset:
+                node_id = str(node.get("id", ""))
+                if node_id:
+                    merged_ids.add(node_id)
+                    merged_files.setdefault(node_id, set()).update(subset_files)
+                if node is not keeper:
+                    drop_objs.add(id(node))
+                    if node_id != keeper_id:
+                        id_remap[(node_id, str(node.get("source_file", "")))] = keeper_id
+                        previous = dropped_remap.setdefault(node_id, keeper_id)
+                        if previous != keeper_id:
+                            conflicting_remaps.add(node_id)
+
+    # The ObjC container/member markers are only needed for this pass; drop them
+    # so the absolute-path base ids never ship into graph.json.
+    for n in all_nodes:
+        n.pop("_objc_class_base_id", None)
+        n.pop("_objc_base_id", None)
+        n.pop("_objc_container_id", None)
+        n.pop("_objc_protocol_member", None)
+        n.pop("_objc_class_member", None)
 
     if not drop_objs:
         return
+
+    # An edge emitted by a file other than the dropped node's own file can still
+    # point at the dropped id. Re-point it whenever no surviving node keeps that
+    # id: a same-named protocol may still own it, in which case the edge is not
+    # dangling and must stay put.
+    surviving_ids = {str(n.get("id", "")) for n in all_nodes if id(n) not in drop_objs}
+    global_remap = {
+        node_id: keeper_id
+        for node_id, keeper_id in dropped_remap.items()
+        if node_id not in surviving_ids and node_id not in conflicting_remaps
+    }
 
     # Drop the redundant duplicate nodes. The surviving (header) node keeps its
     # own label/source_file (and now carries the impl's definition_file/
@@ -5546,15 +5673,42 @@ def _merge_decl_def_classes(
     for e in all_edges:
         src = e.get("source")
         tgt = e.get("target")
+        edge_file = str(e.get("source_file", ""))
+        kind = (member_kind.get((str(tgt), edge_file))
+                or member_kind.get((str(src), edge_file)))
+        remapped_src = id_remap.get((str(src), edge_file))
+        if remapped_src is None:
+            remapped_src = global_remap.get(str(src))
+        if remapped_src is not None:
+            e["source"] = src = remapped_src
+        remapped_tgt = id_remap.get((str(tgt), edge_file))
+        if remapped_tgt is None:
+            remapped_tgt = global_remap.get(str(tgt))
+        if remapped_tgt is not None:
+            e["target"] = tgt = remapped_tgt
         if src not in merged_ids and tgt not in merged_ids:
             rewritten.append(e)
             continue
-        if src == tgt:
+        # Only edges emitted by the merged declaration/definition files are
+        # twins. A same-id node of another kind (e.g. a class sharing an id
+        # with a merged protocol) stays in the graph for disambiguation, and
+        # its own edges must survive this pass.
+        merged_sources: set[str] = set()
+        if src in merged_ids:
+            merged_sources |= merged_files.get(src, set())
+        if tgt in merged_ids:
+            merged_sources |= merged_files.get(tgt, set())
+        if edge_file not in merged_sources:
+            rewritten.append(e)
             continue
         k = (src, tgt, e.get("relation"), e.get("context"))
         if e.get("relation") == "calls":
             # A repeat call site is not a merge twin; keep it for the build's `also_seen`.
             k += (e.get("source_file"), e.get("source_location"))
+        if kind:
+            # A protocol requirement and a class method can share an id before
+            # disambiguation; their edges are not twins.
+            k += (kind,)
         if k in seen_keys:
             continue
         seen_keys.add(k)

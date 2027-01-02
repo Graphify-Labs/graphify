@@ -61,6 +61,34 @@ def test_recursive_call_survives_a_header_impl_fold(tmp_path):
     assert ("rec_fact", "rec_fact", "calls") in edges
 
 
+def test_recursive_call_inside_a_merged_pair_survives(tmp_path):
+    (tmp_path / "Widget.h").write_text(
+        "class Widget {\n"
+        "public:\n"
+        "    int depth(int n) {\n"
+        "        if (n <= 0) return 0;\n"
+        "        return 1 + depth(n - 1);\n"
+        "    }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Widget.cpp").write_text(
+        '#include "Widget.h"\n'
+        "int Widget::depth(int n) {\n"
+        "    if (n <= 0) return 0;\n"
+        "    return 1 + depth(n - 1);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    paths = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    result = extract(paths, cache_root=tmp_path / "cache", parallel=False)
+    depth = next(n for n in result["nodes"] if n.get("label") == ".depth()")
+    assert Path(depth["definition_file"]).name == "Widget.cpp"
+    assert (depth["id"], depth["id"], "calls") in {
+        (e["source"], e["target"], e["relation"]) for e in result["edges"]
+    }
+
+
 def test_header_impl_pair_is_still_folded_once(tmp_path):
     paths = _corpus(tmp_path)
     result = extract(paths, cache_root=tmp_path)
@@ -72,3 +100,100 @@ def test_header_impl_pair_is_still_folded_once(tmp_path):
         if widgets[0]["id"] in (e["source"], e["target"])
     ]
     assert len(keys) == len(set(keys))
+
+
+def test_merge_repoints_edges_from_other_files_to_dropped_objc_class_id():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.m", "_objc_class_base_id": "feature_feature"},
+        {"id": "other_other", "label": "Other", "file_type": "code",
+         "source_file": "Other.m"},
+    ]
+    edges = [
+        {"source": "other_other", "target": "feature_feature_class",
+         "relation": "references", "source_file": "Other.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    assert [n["id"] for n in nodes] == ["feature_h_feature", "feature_feature", "other_other"]
+    assert edges[0]["target"] == "feature_feature"
+    assert all("_objc_class_base_id" not in n for n in nodes)
+
+
+def test_merge_keeps_edges_to_a_live_protocol_id():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature", "label": "<Feature>", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.h", "_objc_class_base_id": "feature_feature"},
+        {"id": "feature_feature_impl", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.m", "_objc_class_base_id": "feature_feature"},
+        {"id": "other_other", "label": "Other", "file_type": "code",
+         "source_file": "Other.m"},
+    ]
+    edges = [
+        {"source": "other_other", "target": "feature_feature",
+         "relation": "implements", "source_file": "Other.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    assert edges[0]["target"] == "feature_feature"
+    protocol = next(n for n in nodes if n["id"] == "feature_feature")
+    assert protocol["label"] == "<Feature>"
+    cls = next(n for n in nodes if n["id"] == "feature_feature_class")
+    assert Path(cls["definition_file"]).name == "Feature.m"
+    assert all(n["id"] != "feature_feature_impl" for n in nodes)
+
+
+def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "foo", "label": "<Foo>", "file_type": "code", "source_file": "Foo.h"},
+        {"id": "foo_class", "label": "Foo", "file_type": "code",
+         "source_file": "Foo.h", "_objc_class_base_id": "foo"},
+        {"id": "foo", "label": "Foo", "file_type": "code", "source_file": "Foo.m"},
+        {"id": "foo_bar", "label": "Foo_Bar", "file_type": "code",
+         "source_file": "Foo.h"},
+        {"id": "foo_bar", "label": "Foo_Bar", "file_type": "code",
+         "source_file": "Foo.m"},
+        {"id": "foo_bar_render", "label": "-render", "file_type": "code",
+         "source_file": "Foo.h", "_objc_container_id": "foo_bar"},
+        {"id": "foo_bar_render", "label": "-render", "file_type": "code",
+         "source_file": "Foo.m", "_objc_container_id": "foo_bar"},
+    ]
+    edges = [
+        {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
+         "source_file": "Foo.h"},
+        {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
+         "source_file": "Foo.m"},
+    ]
+    assert {
+        n["_objc_container_id"] for n in nodes if n.get("label") == "-render"
+    } == {"foo_bar"}
+    _merge_decl_def_classes(nodes, edges)
+    renders = [n for n in nodes if n.get("label") == "-render"]
+    assert len(renders) == 1
+    assert renders[0]["id"] == "foo_bar_render"
+    assert Path(renders[0]["source_file"]).name == "Foo.h"
+    assert Path(renders[0]["definition_file"]).name == "Foo.m"
+    foo_ids = {n["id"] for n in nodes if n.get("label") in ("<Foo>", "Foo")}
+    assert foo_ids == {"foo", "foo_class"}
+    assert not any(e["source"] in foo_ids for e in edges)
+    assert len(edges) == 1
+    assert {(e["source"], e["target"]) for e in edges} == {
+        ("foo_bar", "foo_bar_render"),
+    }
+    bar = next(n for n in nodes if n["id"] == "foo_bar")
+    assert bar["label"] == "Foo_Bar"
+    assert Path(bar["source_file"]).name == "Foo.h"
+    assert Path(bar["definition_file"]).name == "Foo.m"
+    assert all("_objc_container_id" not in n for n in nodes)

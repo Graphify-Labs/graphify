@@ -35,6 +35,79 @@ _OBJC_ENUM_TRAILER_RE = re.compile(
 _CALLABLE = ("_callable",)
 _CALLABLE_CLASS = ("_callable", "_callable_class")
 
+# Preprocessor conditional branches: the parser sees every branch, but only one
+# is compiled, so a reference inside one is not a certain source-backed fact.
+_PREPROC_CONDITIONAL_TYPES = frozenset({
+    "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef",
+})
+
+
+def _preproc_identifier_text(node, source: bytes) -> str | None:
+    ident = next((c for c in node.children if c.type == "identifier"), None)
+    if ident is None:
+        return None
+    return source[ident.start_byte:ident.end_byte].decode("utf-8", errors="replace")
+
+
+def _is_include_guard(node, source: bytes) -> bool:
+    """True when *node* is a whole-file include guard, not a conditional branch.
+
+    A guard is a top-level ``#ifndef NAME`` / ``#if !defined(NAME)`` that
+    wraps the file body (only comments, includes and directives may sit
+    outside it) and opens with ``#define NAME`` for the same name. A header
+    wrapped in one is compiled unconditionally when included, so its
+    declarations are not conditional. ``#ifdef NAME`` is never a guard: a
+    matching ``#define NAME`` inside it does not make the body unconditional.
+    """
+    if node.type not in ("preproc_ifdef", "preproc_if"):
+        return False
+    parent = node.parent
+    if parent is None or parent.type != "translation_unit":
+        return False
+    for sibling in parent.children:
+        if sibling == node or sibling.type in ("comment", "preproc_include", "preproc_call"):
+            continue
+        return False
+    if node.type == "preproc_ifdef":
+        directive = node.children[0].type if node.children else ""
+        if directive != "#ifndef":
+            return False
+        guard_name = _preproc_identifier_text(node, source)
+    else:
+        cond = next((c for c in node.children if c.type == "unary_expression"), None)
+        if cond is None or not any(c.type == "!" for c in cond.children):
+            return False
+        defined = next((c for c in cond.children if c.type == "preproc_defined"), None)
+        if defined is None:
+            return False
+        guard_name = _preproc_identifier_text(defined, source)
+    if not guard_name:
+        return False
+    for child in node.children:
+        if not child.is_named or child.type in (
+            "identifier", "unary_expression", "preproc_defined", "preproc_include",
+            "preproc_call", "comment",
+        ):
+            continue
+        if child.type == "preproc_def":
+            return _preproc_identifier_text(child, source) == guard_name
+        return False
+    return False
+
+
+def _inside_preproc_conditional(node, source: bytes) -> bool:
+    """True when *node* sits inside a preprocessor conditional branch.
+
+    A whole-file include guard is not a branch: it wraps the entire file and is
+    compiled unconditionally when the header is included.
+    """
+    parent = node.parent
+    while parent is not None:
+        if parent.type in _PREPROC_CONDITIONAL_TYPES and not _is_include_guard(parent, source):
+            return True
+        parent = parent.parent
+    return False
+
 
 def _objc_enum_text(data: bytes) -> bytes:
     """Splice lines and strip comments for matching only. Keep the parser's source bytes intact."""
@@ -155,14 +228,27 @@ def extract_objc(path: Path) -> dict:
     # `[self.bar doIt]` / `[_bar doIt]` receiver. A conflicting redeclaration of the
     # same (class, field) tombstones the entry (None) — drop, don't guess.
     objc_field_types: dict[str, dict[str, str | None]] = {}
+    # #6304: complete same-file protocol definitions an `@protocol(Name)`
+    # literal may reference. Keyed by node id so a class/protocol name
+    # collision, a duplicate declaration, or a conditional declaration all
+    # fail closed instead of binding to an ambiguous identity.
+    protocol_defs: dict[str, str] = {}
+    protocol_nids: set[str] = set()
+    ambiguous_protocol_nids: set[str] = set()
+    class_nids: set[str] = set()
+    other_type_nids: set[str] = set()
+    container_base_ids: dict[str, str] = {}
 
-    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = ()) -> None:
+    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = (),
+                 extra: dict | None = None) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
             node = {"id": nid, "label": label, "file_type": "code",
                     "source_file": str_path, "source_location": f"L{line}"}
             for marker in markers:
                 node[marker] = True
+            if extra:
+                node.update(extra)
             nodes.append(node)
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
@@ -187,6 +273,24 @@ def extract_objc(path: Path) -> dict:
     def _get_name(node, field: str) -> str | None:
         n = node.child_by_field_name(field)
         return _read(n) if n else None
+
+    def _protocol_literal_name(node) -> str | None:
+        """Return the protocol name in an `@protocol(Name)` expression, else None."""
+        if node.type != "at_expression":
+            return None
+        call = next((c for c in node.children if c.type == "call_expression"), None)
+        if call is None:
+            return None
+        callee = next((c for c in call.children if c.type == "identifier"), None)
+        if callee is None or _read(callee) != "protocol":
+            return None
+        args = next((c for c in call.children if c.type == "argument_list"), None)
+        if args is None:
+            return None
+        named = [c for c in args.named_children if c.type != "comment"]
+        if len(named) != 1 or named[0].type != "identifier":
+            return None
+        return _read(named[0])
 
     def _is_instance_pointer(method_type, class_name: str) -> bool:
         """Match one pointer to this class, ignoring Objective-C parameter qualifiers."""
@@ -301,6 +405,7 @@ def extract_objc(path: Path) -> dict:
         `enum`/`typedef enum` definitions were dropped entirely.
         """
         enum_nid = _make_id(stem, name)
+        other_type_nids.add(enum_nid)
         add_node(enum_nid, name, line)
         add_edge(file_nid, enum_nid, "contains", line)
         if mapped_members is None:
@@ -498,6 +603,37 @@ def extract_objc(path: Path) -> dict:
 
     macro_enums = _macro_enum_members()
 
+    # A protocol and a class with the same name may share one file (e.g. a
+    # header declaring both, or a .m with @protocol + @implementation). They are
+    # distinct entities, so the class container gets a salted id when its plain
+    # id collides with a protocol declared in the same file; the merge pass
+    # folds the salted class node back with its sibling files via the recorded
+    # base id.
+    protocol_container_ids: set[str] = set()
+    class_container_ids: set[str] = set()
+
+    def _scan_container_ids(node) -> None:
+        t = node.type
+        if t == "class_interface":
+            identifiers = [c for c in node.children if c.type == "identifier"]
+            if identifiers:
+                cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
+                class_container_ids.add(_make_id(cls_stem, _read(identifiers[0])))
+        elif t == "class_implementation":
+            name = next((_read(c) for c in node.children if c.type == "identifier"), None)
+            if name:
+                impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
+                class_container_ids.add(_make_id(impl_stem, name))
+        elif t == "protocol_declaration":
+            name = next((_read(c) for c in node.children if c.type == "identifier"), None)
+            if name:
+                protocol_container_ids.add(_make_id(stem, name))
+        for child in node.children:
+            _scan_container_ids(child)
+
+    _scan_container_ids(root)
+    colliding_class_ids = protocol_container_ids & class_container_ids
+
     # make_id casefolds and strips leading/trailing underscores, and a method's id
     # was minted as plain _make_id(container, name) with no collision check, unlike
     # every other object-oriented extractor (#3302, #4415, #5058, #5151, #5380). Two
@@ -525,6 +661,8 @@ def extract_objc(path: Path) -> dict:
             name = _read(identifiers[0])
             cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             container_nid = _make_id(cls_stem, name)
+            if container_nid in colliding_class_ids:
+                container_nid = _make_id(cls_stem, name, "class")
         elif t == "class_implementation":
             name = next((_read(c) for c in node.children if c.type == "identifier"), None)
             if not name:
@@ -533,6 +671,8 @@ def extract_objc(path: Path) -> dict:
                 return
             impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             container_nid = _make_id(impl_stem, name)
+            if container_nid in colliding_class_ids:
+                container_nid = _make_id(impl_stem, name, "class")
         elif t == "protocol_declaration":
             name = next((_read(c) for c in node.children if c.type == "identifier"), None)
             if name:
@@ -550,7 +690,8 @@ def extract_objc(path: Path) -> dict:
 
     _scan_method_groups(root)
 
-    def walk(node, parent_nid: str | None = None) -> None:
+    def walk(node, parent_nid: str | None = None,
+             container_kind: str | None = None) -> None:
         t = node.type
         line = node.start_point[0] + 1
 
@@ -607,7 +748,7 @@ def extract_objc(path: Path) -> dict:
             identifiers = [c for c in node.children if c.type == "identifier"]
             if not identifiers:
                 for child in node.children:
-                    walk(child, parent_nid)
+                    walk(child, parent_nid, container_kind)
                 return
             name = _read(identifiers[0])
             # A category / class extension extends an existing class, so key its
@@ -618,7 +759,13 @@ def extract_objc(path: Path) -> dict:
             # produced fine when the members lived in `Foo.h` (#1556).
             cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             cls_nid = _make_id(cls_stem, name)
-            add_node(cls_nid, name, line, _CALLABLE_CLASS)
+            base_cls_nid = cls_nid
+            if cls_nid in colliding_class_ids:
+                cls_nid = _make_id(cls_stem, name, "class")
+                container_base_ids[cls_nid] = base_cls_nid
+            class_nids.add(base_cls_nid)
+            add_node(cls_nid, name, line, _CALLABLE_CLASS,
+                     extra={"_objc_class_base_id": base_cls_nid} if cls_nid != base_cls_nid else None)
             add_edge(file_nid, cls_nid, "contains", line)
             # superclass is second identifier after ':'
             colon_seen = False
@@ -666,7 +813,7 @@ def extract_objc(path: Path) -> dict:
                 elif child.type == "instance_variables":
                     _collect_instance_variables(child, cls_nid)
                 elif child.type == "method_declaration":
-                    walk(child, cls_nid)
+                    walk(child, cls_nid, "class")
             return
 
         if t == "class_implementation":
@@ -678,19 +825,25 @@ def extract_objc(path: Path) -> dict:
                     break
             if not name:
                 for child in node.children:
-                    walk(child, parent_nid)
+                    walk(child, parent_nid, container_kind)
                 return
             impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             impl_nid = _make_id(impl_stem, name)
+            base_impl_nid = impl_nid
+            if impl_nid in colliding_class_ids:
+                impl_nid = _make_id(impl_stem, name, "class")
+                container_base_ids[impl_nid] = base_impl_nid
+            class_nids.add(base_impl_nid)
             if impl_nid not in seen_ids:
-                add_node(impl_nid, name, line, _CALLABLE_CLASS)
+                add_node(impl_nid, name, line, _CALLABLE_CLASS,
+                         extra={"_objc_class_base_id": base_impl_nid} if impl_nid != base_impl_nid else None)
                 add_edge(file_nid, impl_nid, "contains", line)
             for child in node.children:
                 if child.type == "instance_variables":
                     _collect_instance_variables(child, impl_nid)
                 elif child.type == "implementation_definition":
                     for sub in child.children:
-                        walk(sub, impl_nid)
+                        walk(sub, impl_nid, "class")
             return
 
         if t == "protocol_declaration":
@@ -701,6 +854,13 @@ def extract_objc(path: Path) -> dict:
                     break
             if name:
                 proto_nid = _make_id(stem, name)
+                if _inside_preproc_conditional(node, source):
+                    ambiguous_protocol_nids.add(proto_nid)
+                elif proto_nid in protocol_nids:
+                    ambiguous_protocol_nids.add(proto_nid)
+                else:
+                    protocol_nids.add(proto_nid)
+                    protocol_defs[name] = proto_nid
                 # A protocol is a type declaration like any other interface, and
                 # the engine marks a Java/C# interface the same way.
                 add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS)
@@ -718,7 +878,7 @@ def extract_objc(path: Path) -> dict:
                                 if base_nid != proto_nid:
                                     add_edge(proto_nid, base_nid, "implements", line)
                 for child in node.children:
-                    walk(child, proto_nid)
+                    walk(child, proto_nid, "protocol")
             return
 
         if t in ("method_declaration", "method_definition"):
@@ -740,7 +900,22 @@ def extract_objc(path: Path) -> dict:
                 method_nid = _underscore_salted_nid(
                     _make_id(container, method_name), method_name, method_name_groups,
                 )
-                add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
+                markers = _CALLABLE
+                if container_kind == "protocol":
+                    markers = _CALLABLE + ("_objc_protocol_member",)
+                elif container_kind == "class":
+                    markers = _CALLABLE + ("_objc_class_member",)
+                base_container = container_base_ids.get(container)
+                extra = {"_objc_container_id": base_container or container}
+                if base_container:
+                    salted_nid = _underscore_salted_nid(
+                        _make_id(container, method_name), method_name, method_name_groups,
+                    )
+                    base_method_nid = _make_id(base_container, method_name)
+                    if salted_nid != _make_id(container, method_name):
+                        base_method_nid = _make_id(base_method_nid, salted_nid.rsplit("_", 1)[-1])
+                    extra["_objc_base_id"] = base_method_nid
+                add_node(method_nid, f"{prefix}{method_name}", line, markers, extra=extra)
                 arity = sum(c.type == "method_parameter" for c in node.children)
                 selectors[container, prefix, tuple(parts), arity] = method_nid
                 add_edge(container, method_nid, "method", line)
@@ -784,11 +959,24 @@ def extract_objc(path: Path) -> dict:
             return
 
         for child in node.children:
-            walk(child, parent_nid)
+            walk(child, parent_nid, container_kind)
 
     walk(root)
     for name, line, members in macro_enums:
         _emit_enum(None, name, line, members)
+
+    # #6304: only a unique, complete, unconditional same-file protocol
+    # definition whose node id did not collide with a class or enum is a safe
+    # `@protocol(Name)` target.
+    node_by_id = {n["id"]: n for n in nodes}
+    resolvable_protocols: dict[str, str] = {}
+    for pname, pnid in protocol_defs.items():
+        if pnid in ambiguous_protocol_nids or pnid in class_nids or pnid in other_type_nids:
+            continue
+        pnode = node_by_id.get(pnid)
+        if pnode is None or pnode.get("label") != f"<{pname}>" or not pnode.get("_callable_class"):
+            continue
+        resolvable_protocols[pname] = pnid
 
     # Second pass: resolve calls inside method bodies
     local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
@@ -968,6 +1156,18 @@ def extract_objc(path: Path) -> dict:
                                 add_edge(caller_nid, target, "accesses",
                                          n.start_point[0] + 1,
                                          confidence="EXTRACTED", weight=1.0)
+            elif n.type == "at_expression":
+                # #6304: `@protocol(Feature)` is a compile-time protocol object
+                # literal. Link the enclosing method to a unique, complete,
+                # same-file protocol definition; a conditional-compilation
+                # branch, forward-only declaration or colliding identity adds
+                # nothing.
+                if not _inside_preproc_conditional(n, source):
+                    proto_name = _protocol_literal_name(n)
+                    target = resolvable_protocols.get(proto_name) if proto_name else None
+                    if target and target != caller_nid:
+                        edges.append(_semantic_reference_edge(
+                            caller_nid, target, "value", str_path, n.start_point[0] + 1))
             elif n.type == "selector_expression":
                 # @selector(doSomething:withParam:) — compile-time method ref.
                 # Match the selector name EXACTLY (a method id is
