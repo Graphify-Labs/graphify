@@ -434,3 +434,29 @@ def test_report_handles_null_and_short_surprise_source_files():
     )
     assert "- `0` --related_to--> `b`  [EXTRACTED]" in out
     assert "  only_one.py → " in out
+
+
+def test_learning_section_handles_null_dead_end_nodes():
+    from graphify.report import _learning_section
+
+    lines: list[str] = []
+    _learning_section(
+        lines,
+        {"dead_ends": [{"question": "where is x?", "nodes": None}]},
+    )
+    assert any("where is x?" in line for line in lines)
+
+
+def test_to_html_aggregated_handles_null_hyperedge_nodes(tmp_path):
+    import networkx as nx
+    from graphify.export import to_html
+
+    G = nx.Graph()
+    G.add_node("a", label="A", source_file="a.py")
+    G.add_node("b", label="B", source_file="b.py")
+    G.add_node("c", label="C", source_file="c.py")
+    G.add_edge("a", "b", relation="calls")
+    G.graph["hyperedges"] = [{"id": "he_null", "label": "NullHE", "nodes": None}]
+    out = tmp_path / "agg_null_he.html"
+    assert to_html(G, {0: ["a", "b"], 1: ["c"]}, str(out), node_limit=2)
+    assert out.exists()
