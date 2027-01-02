@@ -33,31 +33,34 @@ def validate_extraction(data: dict) -> list[str]:
             if not isinstance(node, dict):
                 errors.append(f"Node {i} must be an object")
                 continue
-            for field in REQUIRED_NODE_FIELDS:
-                if field not in node:
-                    errors.append(f"Node {i} (id={node.get('id', '?')!r}) missing required field '{field}'")
+            if not REQUIRED_NODE_FIELDS.issubset(node):
+                for field in REQUIRED_NODE_FIELDS:
+                    if field not in node:
+                        errors.append(f"Node {i} (id={node.get('id', '?')!r}) missing required field '{field}'")
             if "id" in node:
-                try:
-                    hash(node["id"])
-                except TypeError:
-                    errors.append(
-                        f"Node {i} has non-hashable id {node['id']!r} - id must be a string"
-                    )
+                nid = node["id"]
+                if isinstance(nid, str):
+                    node_ids.add(nid)
                 else:
-                    if isinstance(node["id"], str):
-                        node_ids.add(node["id"])
+                    try:
+                        hash(nid)
+                    except TypeError:
+                        errors.append(
+                            f"Node {i} has non-hashable id {nid!r} - id must be a string"
+                        )
                     else:
                         errors.append(f"Node {i} id must be a string")
-            for field in ("label", "source_file"):
-                if field in node and not isinstance(node[field], str):
-                    errors.append(f"Node {i} {field} must be a string")
-            if "file_type" in node and (
-                not isinstance(node["file_type"], str) or node["file_type"] not in VALID_FILE_TYPES
-            ):
-                errors.append(
-                    f"Node {i} (id={node.get('id', '?')!r}) has invalid file_type "
-                    f"'{node['file_type']}' - must be one of {sorted(VALID_FILE_TYPES)}"
-                )
+            if not isinstance(node.get("label", ""), str):
+                errors.append(f"Node {i} label must be a string")
+            if not isinstance(node.get("source_file", ""), str):
+                errors.append(f"Node {i} source_file must be a string")
+            if "file_type" in node:
+                ft = node["file_type"]
+                if not isinstance(ft, str) or ft not in VALID_FILE_TYPES:
+                    errors.append(
+                        f"Node {i} (id={node.get('id', '?')!r}) has invalid file_type "
+                        f"'{ft}' - must be one of {sorted(VALID_FILE_TYPES)}"
+                    )
 
     # Edges - accept "links" (NetworkX <= 3.1) as fallback for "edges"
     edge_list = data.get("edges") if "edges" in data else data.get("links")
@@ -70,24 +73,29 @@ def validate_extraction(data: dict) -> list[str]:
             if not isinstance(edge, dict):
                 errors.append(f"Edge {i} must be an object")
                 continue
-            for field in REQUIRED_EDGE_FIELDS:
-                if field not in edge:
-                    errors.append(f"Edge {i} missing required field '{field}'")
-            if "confidence" in edge and (
-                not isinstance(edge["confidence"], str)
-                or edge["confidence"] not in VALID_CONFIDENCES
-            ):
-                errors.append(
-                    f"Edge {i} has invalid confidence '{edge['confidence']}' "
-                    f"- must be one of {sorted(VALID_CONFIDENCES)}"
-                )
-            for field in ("relation", "source_file"):
-                if field in edge and not isinstance(edge[field], str):
-                    errors.append(f"Edge {i} {field} must be a string")
+            if not REQUIRED_EDGE_FIELDS.issubset(edge):
+                for field in REQUIRED_EDGE_FIELDS:
+                    if field not in edge:
+                        errors.append(f"Edge {i} missing required field '{field}'")
+            if "confidence" in edge:
+                conf = edge["confidence"]
+                if not isinstance(conf, str) or conf not in VALID_CONFIDENCES:
+                    errors.append(
+                        f"Edge {i} has invalid confidence '{conf}' "
+                        f"- must be one of {sorted(VALID_CONFIDENCES)}"
+                    )
+            if not isinstance(edge.get("relation", ""), str):
+                errors.append(f"Edge {i} relation must be a string")
+            if not isinstance(edge.get("source_file", ""), str):
+                errors.append(f"Edge {i} source_file must be a string")
             for endpoint in ("source", "target"):
                 if endpoint not in edge:
                     continue
                 val = edge[endpoint]
+                if isinstance(val, str):
+                    if node_ids and val not in node_ids:
+                        errors.append(f"Edge {i} {endpoint} '{val}' does not match any node id")
+                    continue
                 try:
                     hash(val)
                 except TypeError:
@@ -95,10 +103,7 @@ def validate_extraction(data: dict) -> list[str]:
                         f"Edge {i} {endpoint} {val!r} is non-hashable - must be a string"
                     )
                     continue
-                if not isinstance(val, str):
-                    errors.append(f"Edge {i} {endpoint} must be a string")
-                elif node_ids and val not in node_ids:
-                    errors.append(f"Edge {i} {endpoint} '{val}' does not match any node id")
+                errors.append(f"Edge {i} {endpoint} must be a string")
 
     return errors
 
