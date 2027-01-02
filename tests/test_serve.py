@@ -2538,3 +2538,32 @@ def test_query_graph_text_rejects_non_string_question():
     assert _query_graph_text(G, None) == "error: question must be a string"  # type: ignore[arg-type]
     assert _query_graph_text(G, 123) == "error: question must be a string"  # type: ignore[arg-type]
     assert _query_graph_text(G, "") == "No matching nodes found."
+
+
+def test_shortest_path_rejects_malformed_args_and_bool_max_hops():
+    from graphify.serve import _shortest_path_text
+
+    G = nx.DiGraph()
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type="code", source_file="b.py")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED")
+
+    for bad_hops in (True, False, "bad", float("inf")):
+        assert _shortest_path_text(
+            G, {"source": "Alpha", "target": "Beta", "max_hops": bad_hops}
+        ) == "error: max_hops must be an integer"
+
+    for bad_src in (None, "", "   ", 123, ["Alpha"]):
+        assert _shortest_path_text(
+            G, {"source": bad_src, "target": "Beta"}
+        ) == "error: source must be a non-empty string"
+    assert _shortest_path_text(G, {"target": "Beta"}) == "error: source must be a non-empty string"
+
+    for bad_tgt in (None, "", "   ", 123, ["Beta"]):
+        assert _shortest_path_text(
+            G, {"source": "Alpha", "target": bad_tgt}
+        ) == "error: target must be a non-empty string"
+    assert _shortest_path_text(G, {"source": "Alpha"}) == "error: target must be a non-empty string"
+
+    ok = _shortest_path_text(G, {"source": "Alpha", "target": "Beta", "max_hops": "1"})
+    assert "Shortest path (1 hops):" in ok
