@@ -349,6 +349,53 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     return counts
 
 
+def _per_file_shrink_warnings(
+    existing_nodes: list, new_node_list: list, *, threshold: float = 0.10, min_existing: int = 10,
+) -> list[tuple[str, int, int]]:
+    """Source files whose node count collapsed while the graph total still grew.
+
+    The #479 net-count guard only sees the whole-graph sum, so a chunked
+    semantic pass that thins one of several documents it was handed is
+    invisible whenever other files grew enough to cover the loss (#3090).
+    Measured across 3,139 file-level before/after observations, the drop is
+    bimodal: a code file (going through the deterministic AST path) moves by
+    at most a few percent, while a genuinely thinned file loses 17% or more —
+    there are no observations in between, so any threshold in that gap gives
+    the same answer. 10%, its center, is used here.
+
+    Only a source file present in BOTH snapshots with at least one node left
+    is considered: a file absent from the new graph (count fell to zero)
+    needs the scan root and current ignore rules to tell a deletion or a
+    newly-added ignore pattern from a real loss, which this function — given
+    only two node lists — cannot do, so that case is left alone.
+
+    Returns a list of ``(source_file, existing_count, new_count)`` triples
+    for every file that dropped by more than ``threshold``, sorted by source
+    file for a stable report order.
+    """
+    existing_counts: dict[str, int] = {}
+    for n in existing_nodes:
+        if isinstance(n, dict):
+            sf = n.get("source_file")
+            if sf:
+                existing_counts[sf] = existing_counts.get(sf, 0) + 1
+    new_counts: dict[str, int] = {}
+    for n in new_node_list:
+        if isinstance(n, dict):
+            sf = n.get("source_file")
+            if sf:
+                new_counts[sf] = new_counts.get(sf, 0) + 1
+    flagged = [
+        (sf, before, new_counts[sf])
+        for sf, before in existing_counts.items()
+        if before >= min_existing
+        and sf in new_counts
+        and new_counts[sf] < before * (1 - threshold)
+    ]
+    flagged.sort(key=lambda item: item[0])
+    return flagged
+
+
 def _sanitize_non_finite_json(value: object) -> object:
     """Replace non-finite floats (NaN/Inf/-Inf) with None so JSON output is RFC 8259 valid."""
     if isinstance(value, float):
@@ -494,6 +541,16 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
                     file=_sys.stderr,
                 )
                 return False
+            for sf, before, after in _per_file_shrink_warnings(existing_nodes, new_node_list):
+                import sys as _sys
+                print(
+                    f"[graphify] WARNING: {sf} dropped from {before} to {after} nodes "
+                    f"({100 * (before - after) / before:.0f}% fewer) while the graph "
+                    f"total still grew (#3090). If the file is unchanged on disk and "
+                    f"not newly ignored, a chunked extraction pass likely thinned it; "
+                    f"a full rebuild (/graphify .) re-extracts it from scratch.",
+                    file=_sys.stderr,
+                )
             # The guard passed; free its copies of both graphs before export.
             del existing_nodes, new_node_list, existing_ids
 
