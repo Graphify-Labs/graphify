@@ -2394,3 +2394,35 @@ def test_reference_evidence_does_not_change_survivors_of_other_collisions():
     kept, _ = deduplicate_entities(nodes, edges, communities={})
     survivor = next(n for n in kept if n["id"] == "x_intro")
     assert (survivor["label"], survivor["source_file"]) == ("Introduction to X", "a/x.md")
+
+
+def test_llm_tiebreak_precomputes_labels_and_groups(monkeypatch):
+    from graphify import dedup, llm
+
+    size = 20
+    candidates = [
+        {"id": f"n{i}", "label": f"Concept Entity Number {i}", "source_file": "notes.md"}
+        for i in range(size)
+    ]
+    groups = dedup._UF()
+    original_find = groups.find
+    original_norm = dedup._norm
+    normalizations = group_lookups = 0
+
+    def count_norm(label):
+        nonlocal normalizations
+        normalizations += 1
+        return original_norm(label)
+
+    def count_find(node_id):
+        nonlocal group_lookups
+        group_lookups += 1
+        return original_find(node_id)
+
+    monkeypatch.setattr(llm, "_get_backend_api_key", lambda backend: "local-test")
+    monkeypatch.setattr(llm, "_call_llm", lambda *args, **kwargs: "")
+    monkeypatch.setattr(dedup, "_norm", count_norm)
+    monkeypatch.setattr(groups, "find", count_find)
+    dedup._llm_tiebreak(candidates, groups, {}, backend="claude", low=101, high=102)
+    assert normalizations == size
+    assert group_lookups == size

@@ -1752,14 +1752,21 @@ def _llm_tiebreak(
     except ImportError:
         return
 
+    if len(candidates) < 2:
+        return
+
+    # No unions happen during pair collection, so these groups stay fixed.
+    labels = [_norm(node.get("label", node.get("id", ""))) for node in candidates]
+    groups = [uf.find(node["id"]) for node in candidates]
     ambiguous: list[tuple[dict, dict, float]] = []
     for i, node in enumerate(candidates):
-        norm_i = _norm(node.get("label", node.get("id", "")))
+        norm_i = labels[i]
+        group = groups[i]
         for j in range(i + 1, len(candidates)):
-            neighbor = candidates[j]
-            if uf.find(node["id"]) == uf.find(neighbor["id"]):
+            if group == groups[j]:
                 continue
-            norm_j = _norm(neighbor.get("label", neighbor.get("id", "")))
+            neighbor = candidates[j]
+            norm_j = labels[j]
             # Mirror pass 2: plain Jaro for cross-file long labels (#1243).
             _xfile = (node.get("source_file") or "") != (neighbor.get("source_file") or "")
             if _xfile and max(len(norm_i), len(norm_j)) >= 12:
