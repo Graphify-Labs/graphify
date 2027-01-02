@@ -1249,6 +1249,29 @@ def test_extraction_specs_demand_complete_reads_and_report_coverage():
     )
 
 
+def test_extraction_specs_demand_a_short_canonical_label():
+    """Every host's subagent prompt tells it `label` is a short name, not a summary.
+
+    A semantic subagent with no length guidance can write a whole sentence into
+    `label`. A long free-form label then racks up incidental substring-tier
+    matches in query seed selection and wins the no-backend community labeler's
+    hub-name pick, crowding out the precise short labels code nodes get (#449).
+    Every spec variant must carry the constraint, split hosts and the aider/devin
+    monoliths alike, or a host silently keeps writing summary-style labels.
+    """
+    platforms = gen.load_platforms()
+    for key, platform in sorted(platforms.items()):
+        if platform.bucket == "split":
+            spec = _platform_artifacts(key)[1]["extraction-spec.md"]
+            assert "label RULE" in spec, f"[{key}] the prompt never constrains label content"
+            assert "six words or fewer" in spec, f"[{key}] the prompt never caps label length"
+        elif platform.bucket == "monolith":
+            arts = gen.render(platform)
+            body = arts[0].content
+            assert "label RULE" in body, f"[{key}] the monolith never constrains label content"
+            assert "six words or fewer" in body, f"[{key}] the monolith never caps label length"
+
+
 def test_extraction_spec_writes_chunk_path_when_dispatch_passes_one():
     """A host whose dispatch substitutes CHUNK_PATH must get a spec that writes it.
 
