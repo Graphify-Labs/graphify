@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from operator import itemgetter
 
 from pathlib import Path
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
@@ -113,6 +115,12 @@ _TABLE_RECOVERY_RX = re.compile(
 # unmodelled quoting dialects above; only same-line dynamic SQL is blanked.
 # Closing it would need a real string heuristic (e.g. an end-of-line opening
 # quote), judged not worth the swallow risk in a recovery-only path.
+
+
+def _inside_identifier(spans: list[tuple[int, int]], offset: int) -> bool:
+    """The scanner emits disjoint half-open ranges in source order."""
+    index = bisect_right(spans, offset, key=itemgetter(0)) - 1
+    return index >= 0 and offset < spans[index][1]
 
 
 def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
@@ -1162,7 +1170,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     if root.has_error:
         _masked, _ident_spans = _scan_sql(src_text)
         for m in _TABLE_RECOVERY_RX.finditer(_masked):
-            if any(s <= m.start() < e for s, e in _ident_spans):
+            if _inside_identifier(_ident_spans, m.start()):
                 continue
             table_nids.setdefault(
                 _norm_ident(m.group(1)), _make_id(stem, m.group(1)))
@@ -1252,7 +1260,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         masked_src, ident_spans = _scan_sql(src_text)
         routine_matches = [
             m for m in _ROUTINE_RECOVERY_RX.finditer(masked_src)
-            if not any(s <= m.start() < e for s, e in ident_spans)
+            if not _inside_identifier(ident_spans, m.start())
         ]
         # Every routine the scan finds, by line. A walk routine on a CREATE's
         # line is a misread only when no match on that line carries its id: two
@@ -1307,7 +1315,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         # definition when a spec precedes the body in the same file.
         member_refs: dict[str, set[tuple[str, str]]] = {}
         for m in sorted(_PACKAGE_RECOVERY_RX.finditer(masked_src), key=lambda pm: not pm.group(1)):
-            if any(s <= m.start() < e for s, e in ident_spans):
+            if _inside_identifier(ident_spans, m.start()):
                 continue
             pkg_name = m.group(2)
             pkg_nid = _make_id(stem, pkg_name)
@@ -1352,7 +1360,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                     _add_edge(member_nid, tbl_nid, relation, masked_src.count("\n", 0, span[0] + ref_pos) + 1)
 
         for m in _TRIGGER_RECOVERY_RX.finditer(masked_src):
-            if any(s <= m.start() < e for s, e in ident_spans):
+            if _inside_identifier(ident_spans, m.start()):
                 continue
             trig_name = m.group(1)
             trig_nid = _make_id(stem, trig_name)
@@ -1370,7 +1378,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         # above so references already resolved to this id. _add_node dedupes,
         # so a table that parsed cleanly keeps its walk-emitted node.
         for m in _TABLE_RECOVERY_RX.finditer(masked_src):
-            if any(s <= m.start() < e for s, e in ident_spans):
+            if _inside_identifier(ident_spans, m.start()):
                 continue
             tbl_name = m.group(1)
             tbl_line = src_text[: m.start()].count("\n") + 1
