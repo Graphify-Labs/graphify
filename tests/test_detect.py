@@ -4725,6 +4725,7 @@ def test_detect_graphifyignore_reinclude_keeps_sibling_linked_worktree(tmp_path)
     assert any("app-feature/src/a.py" in f for f in all_files), "re-included worktree was pruned"
     assert not any("app-feature" in p for p in result["pruned_noise_dirs"])
     assert not detect_mod.ignored_predicate(ws)(ws / "app-feature" / "src" / "a.py")
+    assert not detect_mod.ignored_predicate(ws)(ws / "app-feature")
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

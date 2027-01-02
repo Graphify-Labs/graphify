@@ -2204,6 +2204,16 @@ def ignored_predicate(
                 parent, root, explicit_patterns
             ):
                 return True
+        if path.is_dir():
+            if path not in linked_boundaries:
+                main_root = _linked_worktree_main_root(path)
+                linked_boundaries[path] = (
+                    main_root is not None and _resolves_under_root(main_root, root)
+                )
+            if linked_boundaries[path] and not _is_reincluded_by_explicit_rule(
+                path, root, explicit_patterns
+            ):
+                return True
         return _is_scan_ignored(
             path,
             root,
