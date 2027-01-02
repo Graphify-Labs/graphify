@@ -1348,9 +1348,33 @@ def _disambiguate_colliding_node_ids(
         and not _node_is_file_level(node) and node.get("label")
     }
 
+    # File-node ids the persisted graph already holds. A lone stub that shares one
+    # of them must be salted: leaving it on that id attaches its references to the
+    # file node, which is what a full build never does (#6500 family, incremental).
+    _context_file_ids = {
+        node.get("id")
+        for node in (context_nodes or ())
+        if isinstance(node, dict) and node.get("id") and _node_is_file_level(node)
+    }
+
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
+            if (old_id in _context_file_ids
+                    and all(not n.get("source_file") for n in group)):
+                for position, node in enumerate(group):
+                    stub_id = _make_id(old_id, "stub", str(position + 1))
+                    node["id"] = stub_id
+                    for edge in edges:
+                        if edge.get("target") != old_id:
+                            continue
+                        if edge.get("relation") in ("imports", "imports_from", "re_exports"):
+                            continue
+                        edge["target"] = stub_id
+                    for raw_call in raw_calls:
+                        if raw_call.get("callee_id") == old_id:
+                            raw_call["callee_id"] = stub_id
+                continue
             # Alone in this batch, but a file outside it holds the same stub.
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
