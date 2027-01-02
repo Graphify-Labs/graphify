@@ -37,7 +37,8 @@ windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Job Objects a
 
 
 def _run(code: str, limit: str | None) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k != _ENV}
+    # PYTHONHOME, PYTHONWARNINGS and the like would change how the child starts.
+    env = {k: v for k, v in os.environ.items() if k != _ENV and not k.startswith("PYTHON")}
     env["PYTHONPATH"] = str(_REPO)
     if limit is not None:
         env[_ENV] = limit
