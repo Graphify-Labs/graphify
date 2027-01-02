@@ -1363,10 +1363,10 @@ def _disambiguate_colliding_node_ids(
         ):
             keeper = file_holders[0]
             keeper_source = str(keeper.get("source_file") or "")
-            for node in group:
-                if node is keeper:
-                    continue
-                stub_id = _make_id(old_id, "stub")
+            # Position, not just the old id: two or more sourceless stubs in one group
+            # would otherwise share the single salted id and collide again.
+            for position, node in enumerate(n for n in group if n is not keeper):
+                stub_id = _make_id(old_id, "stub", str(position + 1))
                 node["id"] = stub_id
                 for edge in edges:
                     if edge.get("target") != old_id:
