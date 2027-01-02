@@ -126,3 +126,75 @@ def test_alive_unproven_exclusion_kept_with_warning(tmp_path, capsys):
     assert stale == []
     err = capsys.readouterr().err
     assert "fail-closed" in err
+
+
+def test_virtual_source_naming_a_directory_is_not_a_live_file(tmp_path, capsys):
+    """#5809: a virtual source_file (a .sln solution folder, an unresolved
+    import placeholder) that names a DIRECTORY under the root is not a live
+    source file. The corpus only holds files, so the fail-closed guard must not
+    keep it as "alive but excluded" and warn on every run."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    graph_path = _write_graph(tmp_path, ["src/a.py", "src"])
+    detection, seen = _scan(tmp_path)
+
+    stale = _stale_graph_sources(
+        graph_path, _read_graph_for_extraction(graph_path), tmp_path, seen, detection=detection,
+    )
+    assert stale == ["src"]
+    assert "fail-closed" not in capsys.readouterr().err
+
+
+def test_sln_solution_folder_named_like_a_directory_cli(tmp_path):
+    """#5809 end to end: a solution folder named `src` next to a real `src/`
+    directory is kept while declared with no fail-closed warning, and pruned on
+    the next incremental extract once the folder is renamed."""
+    import subprocess
+    import sys
+
+    proj = tmp_path / "repro"
+    (proj / "src" / "App").mkdir(parents=True)
+    sln = proj / "src" / "App.sln"
+    sln.write_text(
+        "Microsoft Visual Studio Solution File, Format Version 12.00\n"
+        'Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", '
+        '"{A5DEB6D0-36AB-4FDF-9325-0AAE75708CFD}"\n'
+        "EndProject\n"
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "App", "App\\App.csproj", '
+        '"{11111111-2222-3333-4444-555555555555}"\n'
+        "EndProject\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "App" / "App.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"></Project>\n', encoding="utf-8")
+    program = proj / "src" / "App" / "Program.cs"
+    program.write_text(
+        "namespace App;\npublic class Program { public static void Main() { } }\n",
+        encoding="utf-8",
+    )
+
+    def extract() -> tuple[str, set[str]]:
+        r = subprocess.run(
+            [sys.executable, "-m", "graphify", "extract", ".", "--code-only", "--no-viz"],
+            cwd=proj, capture_output=True, text=True, timeout=300,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        graph = json.loads((proj / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        return r.stdout + r.stderr, {n.get("source_file") for n in graph["nodes"]}
+
+    _, sources = extract()
+    assert "src" in sources  # the solution-folder node
+
+    with program.open("a", encoding="utf-8") as fh:
+        fh.write("// touch\n")
+    out, sources = extract()
+    assert "fail-closed" not in out, out
+    assert "src" in sources, "a still-declared solution folder must be kept"
+
+    sln.write_text(sln.read_text(encoding="utf-8").replace('= "src", "src"', '= "Lib", "Lib"'),
+                   encoding="utf-8")
+    out, sources = extract()
+    assert "fail-closed" not in out, out
+    assert "Lib" in sources
+    assert "src" not in sources, "the renamed-away solution folder must not linger"
