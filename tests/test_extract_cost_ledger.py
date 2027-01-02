@@ -156,6 +156,41 @@ def _cost_worker(out_dir, n):
         record_run_cost(out_dir, 10, 1, 1)
 
 
+@pytest.mark.parametrize("locked_value", [False, None])
+def test_unlocked_write_warns_on_stderr(monkeypatch, tmp_path, capsys, locked_value):
+    """#5915 follow-up: a timed out lock (False) or one that could not even be
+    opened (None) must still warn that the ledger is being updated unlocked,
+    the same way an unreadable ledger already warns, instead of writing
+    silently."""
+    import contextlib
+    from graphify.report import record_run_cost
+
+    @contextlib.contextmanager
+    def fake_cost_lock(graphify_out, *, timeout=5.0):
+        yield locked_value
+
+    monkeypatch.setattr("graphify.report._cost_lock", fake_cost_lock)
+    result = record_run_cost(tmp_path, 10, 1, 1)
+    assert result is not None
+    assert result["runs"]
+    err = capsys.readouterr().err
+    assert "could not lock" in err
+    assert str(tmp_path / "cost.json") in err
+
+
+def test_locked_write_prints_nothing(monkeypatch, tmp_path, capsys):
+    import contextlib
+    from graphify.report import record_run_cost
+
+    @contextlib.contextmanager
+    def fake_cost_lock(graphify_out, *, timeout=5.0):
+        yield True
+
+    monkeypatch.setattr("graphify.report._cost_lock", fake_cost_lock)
+    record_run_cost(tmp_path, 10, 1, 1)
+    assert capsys.readouterr().err == ""
+
+
 def test_skill_and_cli_paths_both_go_through_the_same_writer(monkeypatch, tmp_path):
     """#5915: the skill snippet used to carry its own copy of the read modify
     write; it now calls graphify.report.record_run_cost, the same function the

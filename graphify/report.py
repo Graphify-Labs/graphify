@@ -175,7 +175,12 @@ def record_run_cost(graphify_out: "str | Path", input_tokens: int, output_tokens
 
     graphify_out = Path(graphify_out)
     cost_path = graphify_out / "cost.json"
-    with _cost_lock(graphify_out):
+    with _cost_lock(graphify_out) as locked:
+        if not locked:
+            print(
+                f"graphify: warning: could not lock {cost_path}, updating it unlocked",
+                file=sys.stderr,
+            )
         cost = {"runs": [], "total_input_tokens": 0, "total_output_tokens": 0}
         if cost_path.exists():
             try:
