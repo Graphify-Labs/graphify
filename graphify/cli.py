@@ -6537,6 +6537,18 @@ def dispatch_command(cmd: str) -> None:
                     _cleared_semantic = _shrink[2]
             merged["nodes"] = _dedupe_nodes(merged["nodes"])
             merged["edges"] = _dedupe_edges(merged["edges"])
+            # A stub the re-extraction stranded has no edge left after the dedupe
+            # above; the clustered path collects those in build_merge's orphan
+            # sweep, which this raw path never runs (#5726).
+            from graphify.build import sweep_stranded_stubs as _sweep_stubs
+            _stranded = _sweep_stubs(
+                merged["nodes"], merged["edges"], merged.get("hyperedges"),
+            )
+            if _stranded:
+                print(
+                    f"[graphify extract] removed {len(_stranded)} stranded stub "
+                    f"node(s) left with no edges by re-extraction."
+                )
             merged["multigraph"] = _has_parallel_links(
                 merged["edges"], directed=bool(merged.get("directed", False))
             )
