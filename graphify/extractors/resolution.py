@@ -4138,21 +4138,24 @@ def _python_eager_calls(nodes, source: bytes):
             "list", "tuple", "set", "dictionary", "pair", "decorated_definition", "decorator",
         ):
             pending.extend(node.named_children)
-        elif node.type == "boolean_operator":
-            left = node.child_by_field_name("left")
-            if left is not None:
-                pending.append(left)  # The right operand can be short-circuited.
-        elif node.type == "if_statement":
-            condition = node.child_by_field_name("condition")
-            if condition is not None:
-                pending.append(condition)
-            while (condition is not None and condition.type == "parenthesized_expression"
-                   and condition.named_child_count == 1):
+        elif node.type in ("boolean_operator", "if_statement"):
+            condition = node.child_by_field_name("left" if node.type == "boolean_operator" else "condition")
+            if condition is None:
+                continue
+            pending.append(condition)
+            while condition.type == "parenthesized_expression" and condition.named_child_count == 1:
                 condition = condition.named_children[0]
+            if node.type == "boolean_operator":
+                operator = node.child_by_field_name("operator")
+                if operator is not None and (condition.type, operator.type) in (("true", "and"), ("false", "or")):
+                    right = node.child_by_field_name("right")
+                    if right is not None:
+                        pending.append(right)
+                continue
             branch = None
-            if condition is not None and condition.type == "true":
+            if condition.type == "true":
                 branch = node.child_by_field_name("consequence")
-            elif condition is not None and condition.type == "false":
+            elif condition.type == "false":
                 alternatives = node.children_by_field_name("alternative")
                 if len(alternatives) == 1 and alternatives[0].type == "else_clause":
                     branch = alternatives[0].child_by_field_name("body")
