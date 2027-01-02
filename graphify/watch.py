@@ -4363,6 +4363,9 @@ def _rebuild_code_inner(
                         }
                         if fwd_metadata:
                             ctx_node["metadata"] = fwd_metadata
+                        if metadata.get("language") in ("gdscript", "godot"):
+                            # Relative updates persist paths against project_root, not the scan root.
+                            ctx_node["_gd_source_path"] = ctx_identity
                     resolution_context_nodes.append(ctx_node)
                 # #2437: the member-call resolvers map receiver type -> owning
                 # class -> method through contains/method edges; hand over the

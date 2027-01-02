@@ -76,6 +76,8 @@ _EXT_TO_GLOB: dict[str, tuple[str, ...]] = {
     ".php": ("*.php",),
     ".scala": ("*.scala",),
     ".dart": ("*.dart",),
+    ".gd": ("*.gd", "*.GD"),
+    ".GD": ("*.gd", "*.GD"),
 }
 
 
