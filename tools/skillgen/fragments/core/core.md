@@ -12,6 +12,7 @@ Turn any folder of files into a navigable knowledge graph with community detecti
 /graphify https://github.com/<owner>/<repo>           # clone repo then run full pipeline on it
 /graphify https://github.com/<owner>/<repo> --branch <branch>  # clone a specific branch
 /graphify <url1> <url2> ...                           # clone multiple repos, build each, merge into one cross-repo graph
+/graphify <path> --code-only                          # build the code graph without semantic extraction
 /graphify <path> --mode deep                          # thorough extraction, richer INFERRED edges
 /graphify <path> --update                             # incremental - re-extract only new/changed files
 /graphify <path> --force                              # full rebuild allowing graph shrink (e.g. after deleting files)
@@ -67,6 +68,8 @@ Only when the path is one or more `https://github.com/...` URLs, or several loca
 ### Step 1 - Ensure graphify is installed
 
 @@INSTALL@@
+
+**When the user requests `--code-only`**, run `graphify extract <path> --code-only` with the resolved local path as one argument. This also handles incremental builds. Pass `--force` only if requested. Report the command's result and stop here, even on failure. Skip transcription, semantic subagents and inline document reads. A fresh graph omits non-code files. A rebuild can retain previously extracted semantic nodes.
 
 ### Step 2 - Detect files
 
