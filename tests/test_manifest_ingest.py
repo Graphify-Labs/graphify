@@ -365,3 +365,40 @@ def test_pom_resolves_property_in_artifact_id(tmp_path):
     res = extract_package_manifest(pom)
     assert len(res["nodes"]) == 1
     assert res["nodes"][0]["label"] == "com.example:billing-api"
+
+
+def test_pom_resolves_nested_property_in_artifact_id(tmp_path):
+    """An <artifactId> property whose value is itself a placeholder must resolve fully."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <lib.name>${base.name}</lib.name>
+    <base.name>core</base.name>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${lib.name}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:core"
+
+
+def test_pom_property_cycle_in_artifact_id_terminates(tmp_path):
+    """Cyclic property references must not loop forever."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <a>${b}</a>
+    <b>${a}</b>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${a}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1

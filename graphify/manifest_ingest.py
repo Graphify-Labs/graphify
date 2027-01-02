@@ -320,7 +320,15 @@ def _parse_pom(text: str) -> dict | None:
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
-        resolved = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), value.strip())
+        resolved = value.strip()
+        seen = set()
+        # Resolve nested placeholders (${lib.name} -> ${base} -> core), stopping on cycles.
+        while resolved not in seen:
+            seen.add(resolved)
+            expanded = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), resolved)
+            if expanded == resolved:
+                break
+            resolved = expanded
         return resolved.strip()
 
     aid = _resolve(aid)
