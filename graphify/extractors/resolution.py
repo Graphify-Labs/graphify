@@ -1381,6 +1381,11 @@ def _disambiguate_colliding_node_ids(
                 for raw_call in raw_calls:
                     if raw_call.get("callee_id") == old_id:
                         raw_call["callee_id"] = stub_id
+            # The group IS ambiguous: two nodes shared this id. Leaving it out of
+            # `ambiguous_ids` would make the tail treat it as an unambiguous alias and
+            # rewrite every edge that names the id onto the salted stub, which is how
+            # the file node lost its own contains/imports edges (#6504).
+            ambiguous_ids.add(old_id)
             continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
