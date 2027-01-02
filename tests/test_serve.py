@@ -1644,7 +1644,7 @@ def test_subgraph_to_text_no_banner_when_only_edges_overflow():
     # A complete answer renders the whole subgraph: suppressing the banner must
     # not silently truncate the trailing edges either (a `return output[:cut_at]`
     # would drop them and still pass the assertions above).
-    assert len(edge_lines) == len(edges), "all edges must survive a complete answer"
+    assert _edge_count(edge_lines) == len(edges), "all edges must survive a complete answer"
 
 
 def test_subgraph_to_text_overshoot_notice_when_edges_exceed_budget():
@@ -1668,11 +1668,42 @@ def test_subgraph_to_text_overshoot_notice_when_edges_exceed_budget():
     node_lines = [l for l in text.splitlines() if l.startswith("NODE ")]
     edge_lines = [l for l in text.splitlines() if l.startswith("EDGE ")]
     assert len(node_lines) == len(labels)
-    assert len(edge_lines) == len(edges), "complete answer: edges must not be dropped"
+    assert _edge_count(edge_lines) == len(edges), "complete answer: edges must not be dropped"
     assert "Complete answer over budget" in text
     assert str(len(labels)) in text and str(len(edges)) in text
     assert "raise" not in text.lower(), "must not repeat the advice that caused the overshoot"
     assert "TRUNCATED" not in text and "truncated" not in text
+
+
+def _edge_count(edge_lines: list[str]) -> int:
+    """Edges in EDGE lines; an over-budget answer groups several targets per line with '; '."""
+    return sum(1 + line.count("; ") for line in edge_lines)
+
+
+def test_subgraph_to_text_groups_edges_to_fit_a_complete_answer_in_budget():
+    """#2784 follow-up: when every node fits but the one-line-per-edge answer does
+    not, the edges are written grouped by source. Nothing is dropped (#2601): every
+    target keeps its own confidence and site line, and the answer fits the budget."""
+    G = nx.Graph()
+    G.add_node("hub", label="hub", source_file="src/app/hub.py", source_location="L1", community="c")
+    targets = [f"callee_{i}" for i in range(30)]
+    for i, t in enumerate(targets):
+        G.add_node(t, label=t, source_file="src/app/lib.py", source_location=f"L{i}", community="c")
+        G.add_edge("hub", t, relation="calls", confidence="EXTRACTED",
+                   source_file="src/app/hub.py", source_location=f"L{100 + i}", _src="hub", _tgt=t)
+    edges = [("hub", t) for t in targets]
+    flat = _subgraph_to_text(G, set(G.nodes), edges, token_budget=100_000)
+    budget = len(flat) // 3 - 50  # the flat answer no longer fits
+    text = _subgraph_to_text(G, set(G.nodes), edges, token_budget=budget)
+    assert len(text) <= budget * 3, "grouped answer must fit the budget"
+    assert "over budget" not in text and "TRUNCATED" not in text
+    edge_lines = [l for l in text.splitlines() if l.startswith("EDGE ")]
+    assert len(edge_lines) == 1 and _edge_count(edge_lines) == len(targets)
+    assert edge_lines[0].endswith("(at=src/app/hub.py)")
+    for i, t in enumerate(targets):
+        assert f"{t} [EXTRACTED] @L{100 + i}" in edge_lines[0]
+    flat_edges = sum(len(l) for l in flat.splitlines() if l.startswith("EDGE "))
+    assert len(edge_lines[0]) < flat_edges * 0.6
 
 
 def test_subgraph_to_text_no_overshoot_notice_when_edges_fit_too():
