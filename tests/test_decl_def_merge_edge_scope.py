@@ -186,6 +186,7 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
     assert bar["label"] == "Foo_Bar"
     assert Path(bar["source_file"]).name == "Foo.h"
     assert Path(bar["definition_file"]).name == "Foo.m"
+    assert len(edges) == 1
     assert {(e["source"], e["target"]) for e in edges} == {
         ("foo_bar", "foo_bar_render"),
     }
