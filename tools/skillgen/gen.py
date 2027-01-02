@@ -1297,6 +1297,65 @@ def _is_graph_diff_direction_fix_line(line: str) -> bool:
     )
 
 
+def _is_explain_direction_fix_removed_line(line: str) -> bool:
+    """Whether a removed line is part of the pre #4471 explain fallback.
+
+    The fallback loaded ``graph.json`` however its own ``directed`` flag said
+    and walked plain ``G.neighbors()``, so a canonical (``directed: false``)
+    export printed every connection as outgoing and kept only the first of
+    several parallel relations between the same pair.
+    """
+    stripped = line.strip()
+    if stripped == "for neighbor in G.neighbors(nid):":
+        return True
+    return any(marker in line for marker in (
+        "nlabel = G.nodes[neighbor].get('label', neighbor)",
+        "src_file = G.nodes[neighbor].get('source_file', '')",
+        "print(f'  --{rel}--> {nlabel} [{conf}] ({src_file})')",
+        "_raw = G[nid][neighbor]; edge = next(iter(_raw.values())",
+    ))
+
+
+def _is_explain_direction_fix_added_line(line: str) -> bool:
+    """Whether an added line is part of the post #4471 explain fallback.
+
+    It now forces ``directed=True`` on load (recovering the stored arc, with
+    ``_src`` breaking the tie when undirected storage canonicalized its
+    endpoint order), walks successors and predecessors separately, keeps
+    every parallel edge instead of just the first, counts a self loop once,
+    and prints the edge's own location instead of the neighbor's file.
+    """
+    stripped = line.strip()
+    if stripped in (
+        "if 'links' not in data and 'edges' in data:",
+        "data = dict(data, links=data['edges'])",
+        "def _parallel_edges(u, v):",
+        "raw = G[u][v]",
+        "return list(raw.values()) if isinstance(G, nx.MultiDiGraph) else [raw]",
+        "conns = []",
+        "loop_seen = False",
+        "for nb in G.successors(nid):",
+        "for nb in G.predecessors(nid):",
+        "for direction, nb, edge in conns:",
+        "loop_seen = loop_seen or nb == nid",
+        "if nb == nid and loop_seen:",
+        "continue  # the self loop was already recorded from the successors pass above",
+    ):
+        return True
+    return any(marker in line for marker in (
+        "data = dict(data, directed=True)",
+        "_parallel_edges(nid, nb)",
+        "_parallel_edges(nb, nid)",
+        "conns.append((",
+        "nlabel = G.nodes[nb].get('label', nb)",
+        "loc = edge.get('source_location')",
+        "sfile = edge.get('source_file')",
+        "at = f' ({sfile}",
+        "arrow = f'--{rel}-->' if direction == 'out' else",
+        "print(f'  {arrow} {nlabel} [{conf}]{at}')",
+    ))
+
+
 def _is_persisted_scan_options_fix_line(line: str) -> bool:
     """Skill scans reuse CLI corpus-shaping options without changing detect defaults (#4240)."""
     return line.strip() in (
@@ -1577,10 +1636,30 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_get_section_tool_line,
 )
 
+_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS = (
+    _is_explain_direction_fix_removed_line,
+)
+_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS = (
+    _is_explain_direction_fix_added_line,
+)
 
-def _is_sanctioned_monolith_diff(line: str) -> bool:
-    """Whether a single added/removed monolith line is an allowed change."""
-    return not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS)
+
+def _is_sanctioned_monolith_diff(line: str, *, added: bool) -> bool:
+    """Whether a single added/removed monolith line is an allowed change.
+
+    Most predicates in ``_SANCTIONED_MONOLITH_DIFFS`` match an unordered pair
+    (the old removed line and the new added line) because the two never
+    collide and tracking direction would add nothing. A predicate whose old
+    and new forms could otherwise swap sides undetected (#4471) is split into
+    a removed only and an added only variant instead, so a future reversion
+    back to the old fallback is still caught rather than silently sanctioned.
+    """
+    if not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS):
+        return True
+    direction_preds = (
+        _SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS if added else _SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS
+    )
+    return any(pred(line) for pred in direction_preds)
 
 
 def monolith_roundtrip(platform: Platform) -> list[str]:
@@ -1617,8 +1696,14 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
-        if _is_sanctioned_monolith_diff(line):
+    for line in added.elements():
+        if _is_sanctioned_monolith_diff(line, added=True):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
+        if _is_sanctioned_monolith_diff(line, added=False):
             continue
         problems.append(
             f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"

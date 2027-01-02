@@ -643,6 +643,24 @@ def test_monolith_roundtrip_passes_for_aider_and_devin():
         assert problems == [], f"[{key}]\n" + "\n".join(problems)
 
 
+def test_explain_direction_fix_sanctions_only_the_correct_direction():
+    """#4471: the old plain neighbors() walk and the new direction-aware,
+    parallel-edge-preserving walk must not swap sides — a future accidental
+    reversion back to the old fallback must still be caught by the round
+    trip guard, not silently sanctioned."""
+    old_line = "for neighbor in G.neighbors(nid):"
+    new_line = "for nb in G.successors(nid):"
+    assert gen._is_sanctioned_monolith_diff(old_line, added=False)
+    assert gen._is_sanctioned_monolith_diff(new_line, added=True)
+    assert not gen._is_sanctioned_monolith_diff(old_line, added=True)
+    assert not gen._is_sanctioned_monolith_diff(new_line, added=False)
+    platforms = gen.load_platforms()
+    for key in ("aider", "devin"):
+        body = gen.render(platforms[key])[0].content
+        assert new_line in body
+        assert old_line not in body
+
+
 def test_monoliths_change_only_sanctioned_lines():
     """Every line that differs from pristine v8 is a sanctioned change-class.
 
