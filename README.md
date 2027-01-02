@@ -582,6 +582,7 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 | `GRAPHIFY_CLAUDE_PROMPT_CACHE` | on | System-prompt caching for `--backend claude`. `0`/`false`/`no`/`off` disables it (e.g. when an Anthropic-compatible endpoint rejects `cache_control`); invalid values error before the request. Applies to Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, not Bedrock, Claude CLI, or the local cache. Caching is requested, not guaranteed, and unsupported-cache errors are not silently retried. |
 | `GRAPHIFY_CLAUDE_CLI_MODEL` | Opus | Model for the `claude-cli` backend. `haiku` or `sonnet` suffice for community naming; the semantic extraction pass benefits from a larger model. |
 | `GRAPHIFY_CLAUDE_CLI_ARGS` | (none) | Extra flags passed during extraction and labeling, shell-quoted. E.g. `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list. |
+| `GRAPHIFY_BACKUP_KEEP` | keep all | Before overwriting a graph with LLM-extracted or curated labels, graphify copies it to a dated folder, `graphify-out/YYYY-MM-DD/` (one per day). `N` keeps only the `N` most recent: older dated folders are deleted after a successful backup, today's is always kept, and nothing else in `graphify-out/` is touched. A value that is not an integer `>= 1` prints a warning and keeps everything. `GRAPHIFY_NO_BACKUP=1` turns the backups off. |
 
 ---
 
