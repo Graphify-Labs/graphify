@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — notebook review follow-up
+
+- Notebook sidecars refuse existing symlinks and replace their own directory entry atomically, so a final-component symlink or hardlink cannot redirect a write. The configured output directory remains trusted; this is not protection against concurrent replacement of its ancestors.
+- Normalize the notebook filename stem and provenance header to NFC as well as the path hash, keeping names and payloads stable across NFC/NFD checkouts.
+
+---
+
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
 ## 0.9.140 (2026-12-31)

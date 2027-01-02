@@ -1242,6 +1242,52 @@ def test_incremental_extract_prunes_excluded_file_listed_in_manifest(
     assert any("keep.py" in s for s in sources)
 
 
+@pytest.mark.parametrize("flags", [[], ["--no-cluster"], ["--force"], ["--force", "--code-only"]])
+@pytest.mark.parametrize("remove", [True, False])
+@pytest.mark.parametrize("directory", ["project", "cafe\u0301"])
+def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove, directory):
+    import json
+    tmp_path = tmp_path / directory
+    tmp_path.mkdir()
+    project = _two_file_corpus(tmp_path)
+    source = project / "report.ipynb"
+    source.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": "# Notes"}]}))
+    out = tmp_path / "out"
+    _clear_backend_keys(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
+
+    def semantic(paths, **kwargs):
+        sidecar, = paths
+        result = {"nodes": [{"id": "notes", "label": "Notes", "file_type": "document",
+                           "source_file": str(sidecar)}],
+                "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1}
+        kwargs["on_chunk_done"](0, 1, result)
+        return result
+
+    monkeypatch.setattr("graphify.llm.extract_corpus_parallel", semantic)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(mainmod.sys, "argv", [
+        "graphify", "extract", str(project), "--backend", "claude", "--out", str(out),
+    ])
+    graph = out / "graphify-out" / "graph.json"
+    for active in (True, False, False):
+        mainmod.sys.argv[7:] = flags if not active or "--force" not in flags else []
+        if not active:
+            if remove:
+                source.unlink(missing_ok=True)
+            else:
+                source.write_text('{"cells":[]}')
+        try:
+            mainmod.main()
+        except SystemExit as exit_info:
+            assert exit_info.code == 0
+        sidecar, = (graph.parent / "converted").glob("report_*.md")
+        sources = _node_sources(graph)
+        assert any(sidecar.name in s for s in sources) == active
+        assert any("keep.py" in s for s in sources)
+        assert (_manifest_row(graph.with_name("manifest.json"), sidecar.name) is not None) == active
+
+
 def test_no_cluster_incremental_prunes_newly_excluded_file(
     monkeypatch, tmp_path, capsys
 ):

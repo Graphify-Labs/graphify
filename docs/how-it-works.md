@@ -15,11 +15,38 @@ Video and audio files are transcribed with faster-whisper. To focus the transcri
 **Pass 3 — Docs, papers, images (LLM subagents, costs tokens)**
 Your assistant's subagents (or, with `graphify extract --backend`, a model such as Gemini, Kimi, OpenAI, DeepSeek or a local Ollama model) run in parallel over markdown, PDFs, images, and transcripts. Each subagent reads a batch of files and outputs a JSON fragment: nodes, edges, and any group relationships. The fragments are merged into a single graph.
 
-Before Pass 3, optional converters turn supported pointer/binary formats into
-Markdown sidecars under `graphify-out/converted/`. Office files (`.docx`,
-`.xlsx`) use the `[office]` extra. Google Workspace shortcuts (`.gdoc`,
-`.gsheet`, `.gslides`) are opt-in with `--google-workspace` or
-`GRAPHIFY_GOOGLE_WORKSPACE=1` and require an authenticated `gws` CLI.
+Before Pass 3, converters turn supported pointer/binary/notebook formats into
+Markdown sidecars under `graphify-out/converted/`. Jupyter notebooks (`.ipynb`)
+are converted with the stdlib (code cells as fenced blocks using the kernel
+language, Markdown cells verbatim, raw cells as fenced plain text and outputs
+stripped). The 128 MiB JSON input limit includes stored outputs. No extra
+installation is needed. Detection lists valid notebooks
+with no cell text in `empty_notebooks`. An empty notebook retires its previous
+document on incremental updates. An unreadable notebook reports a conversion
+failure instead. If a Markdown, raw or heading cell lacks a source field,
+the reader can still return other cells for inspection. Detection waits for
+a complete export before creating or replacing a sidecar. It keeps a prior
+document intact in the meantime. Unknown cell types are skipped alongside supported cells.
+If all cells are unsupported, conversion fails so the notebook is not
+mistaken for an empty document. Legacy worksheets support heading cells
+and code stored in `input`.
+
+Newly indexed notebooks record their relative source and a project identifier
+in the manifest. This lets an incremental scan retire a deleted notebook's
+document even when `--out` is external. Older rows without that evidence
+need a scan with the original notebook present before deletion can be tracked.
+The notebook path emits one document sidecar in source-cell order. Fenced code
+is input to the document pass; it is not automatically extracted as per-language
+AST code. Kernel metadata supplies the fence label, with a generic fallback;
+cell-level Databricks magics are not language-routed. Output stripping reduces
+noise but does not redact secrets in source or Markdown. Review inputs before
+semantic extraction. Sidecars are compared by content so output-only reruns do
+not rewrite them. These properties do not establish runtime data lineage or a
+measured token saving.
+
+Office files (`.docx`, `.xlsx`) use the `[office]` extra. Google Workspace
+shortcuts (`.gdoc`, `.gsheet`, `.gslides`) are opt-in with `--google-workspace`
+or `GRAPHIFY_GOOGLE_WORKSPACE=1` and require an authenticated `gws` CLI.
 
 ---
 

@@ -1514,6 +1514,7 @@ def _git_head(cwd: Path | str | None = None) -> str | None:
 from graphify.detect import (
     CODE_EXTENSIONS,
     DOC_EXTENSIONS,
+    NOTEBOOK_EXTENSIONS,
     PAPER_EXTENSIONS,
     IMAGE_EXTENSIONS,
     _load_graphifyignore,
@@ -1527,7 +1528,7 @@ from graphify.rcfile import (
     set_language_overrides,
 )
 
-_WATCHED_EXTENSIONS = CODE_EXTENSIONS | DOC_EXTENSIONS | PAPER_EXTENSIONS | IMAGE_EXTENSIONS
+_WATCHED_EXTENSIONS = CODE_EXTENSIONS | DOC_EXTENSIONS | PAPER_EXTENSIONS | IMAGE_EXTENSIONS | NOTEBOOK_EXTENSIONS
 _CODE_EXTENSIONS = CODE_EXTENSIONS
 
 
@@ -3853,6 +3854,7 @@ def _rebuild_code_inner(
         from graphify.extract import extract, _get_extractor
         from graphify.detect import (
             classify_manifest_deletions,
+            _retire_missing_notebooks,
             classify_manifest_files,
             detect,
             is_resolution_input,
@@ -3946,8 +3948,11 @@ def _rebuild_code_inner(
         # None — the full path. "No rows" means the baseline is unknown, and the
         # only safe reading of unknown is "do the work"; `detect_incremental`
         # makes the same call for `graphify extract` (#1925).
-        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
+        manifest = {}
+        if (out / "graph.json").is_file():
             manifest = load_manifest(str(out / "manifest.json"), root=watch_root)
+            _retire_missing_notebooks(detected, manifest, watch_root, watch_root / _GRAPHIFY_OUT / "converted")
+        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
             if manifest:
                 resolution_inputs = detected.get("resolution_inputs") or []
                 _changed_buckets, _unchanged_buckets = classify_manifest_files(
@@ -3970,6 +3975,7 @@ def _rebuild_code_inner(
                         *(f for bucket in detected["files"].values() for f in bucket),
                     ],
                     root=watch_root,
+                    retired_notebooks=detected.get("retired_notebooks", ()),
                 )
                 res_changes = [
                     f
@@ -4076,7 +4082,9 @@ def _rebuild_code_inner(
         # graph must be allowed to self-heal on a full rebuild without the
         # shrink-guard refusing the smaller write.
         semantic_doc_files: set[Path] = set()
-        if ast_doc_files and existing_graph.exists():
+        retired = detected.get("retired_notebooks", ())
+        retired_sources: set[Path] = set()
+        if (ast_doc_files or retired) and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
                 prior = json.loads(existing_graph.read_text(encoding="utf-8"))
@@ -4087,6 +4095,17 @@ def _rebuild_code_inner(
                     watch_root=watch_root,
                     normalize_source=_nsf,
                 )
+                if retired:
+                    # A cache entry can outlive the graph row. Do not mark
+                    # unrelated later rebuilds as having explicit deletions.
+                    previous_sources = {
+                        prior_paths.identity(node.get("source_file"))
+                        for node in prior.get("nodes", [])
+                    }
+                    retired_sources = {
+                        Path(p) for p in retired
+                        if prior_paths.absolute_identity(p, project_root) in previous_sources
+                    }
                 # Semantic doc nodes lack the AST origin marker. Gate on the
                 # doc-shaped subset of the six-value file_type enum
                 # (document/concept/rationale/paper AND code) rather than
@@ -4123,6 +4142,10 @@ def _rebuild_code_inner(
                         in semantic_doc_identities
                     }
             except Exception:
+                if retired:
+                    # Keep the old graph and origin rows together for retry.
+                    print("[graphify watch] Cannot verify retired notebooks in the prior graph. Retry the rebuild.")
+                    return False
                 semantic_doc_files = set()
 
         # Incremental path: when the caller passed an explicit change list,
@@ -4135,6 +4158,11 @@ def _rebuild_code_inner(
             for root in (project_root, watch_root):
                 deleted_paths.add(_nsf(str(path), str(root)) or str(path))
 
+        # Empty notebooks retire a document even though its cache file still
+        # exists. The normal changed-path branch preserves existing files.
+        for retired_source in retired_sources:
+            _add_deleted_source(retired_source)
+
         if changed_paths is not None:
             code_set = {Path(os.path.abspath(p)) for p in code_files}
             # #1915: semantic-backed docs are never AST-quick-scanned; their
@@ -4146,6 +4174,13 @@ def _rebuild_code_inner(
             wanted: list[Path] = []
             ignore_rules_changed = False
             change_root = Path.cwd().resolve()
+            # Explicit events name the notebook, not the generated Markdown.
+            # A deleted peer can also rename a surviving notebook's sidecar.
+            if detected.get("notebook_sources"):
+                changed_docs, _ = classify_manifest_files(
+                    {"document": list(detected["notebook_sources"])}, manifest, kind="ast",
+                )
+                changed_paths = [*changed_paths, *map(Path, changed_docs.get("document", ()))]
             for raw in changed_paths:
                 candidates = _changed_path_candidates(
                     raw,
@@ -4675,6 +4710,7 @@ def _rebuild_code_inner(
                     _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                     kind="ast", root=watch_root,
                     scan_corpus={f for _fl in detected["files"].values() for f in _fl},
+                    notebook_sources=detected.get("notebook_sources"),
                     clear_ast=_failed_ast_sources or None,
                 )
                 _stamp_build_state()
@@ -4723,6 +4759,7 @@ def _rebuild_code_inner(
                         _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                         kind="ast", root=watch_root,
                         scan_corpus={f for _fl in detected["files"].values() for f in _fl},
+                        notebook_sources=detected.get("notebook_sources"),
                         clear_ast=_failed_ast_sources or None,
                     )
                 except Exception:
@@ -4977,6 +5014,7 @@ def _rebuild_code_inner(
                 _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
                 kind="ast", root=watch_root,
                 scan_corpus={f for _fl in detected["files"].values() for f in _fl},
+                notebook_sources=detected.get("notebook_sources"),
                 clear_ast=_failed_ast_sources or None,
             )
         except Exception:
