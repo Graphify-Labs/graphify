@@ -320,16 +320,20 @@ def _parse_pom(text: str) -> dict | None:
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
-        resolved = value.strip()
-        seen = set()
-        # Resolve nested placeholders (${lib.name} -> ${base} -> core), stopping on cycles.
-        while resolved not in seen:
-            seen.add(resolved)
-            expanded = re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), resolved)
-            if expanded == resolved:
-                break
-            resolved = expanded
-        return resolved.strip()
+
+        def expand(text: str, active: frozenset) -> str:
+            def replace(m: "re.Match[str]") -> str:
+                key = m.group(1)
+                if key not in props or key in active:
+                    # Unknown properties stay as written; a property that refers
+                    # back to itself (directly or through others) is left
+                    # unresolved instead of expanding forever.
+                    return m.group(0)
+                return expand(props[key], active | {key})
+
+            return re.sub(r"\$\{([^}]+)\}", replace, text)
+
+        return expand(value.strip(), frozenset()).strip()
 
     aid = _resolve(aid)
     if not aid:

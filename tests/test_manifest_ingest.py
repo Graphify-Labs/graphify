@@ -402,3 +402,39 @@ def test_pom_property_cycle_in_artifact_id_terminates(tmp_path):
     )
     res = extract_package_manifest(pom)
     assert len(res["nodes"]) == 1
+
+
+def test_pom_growing_self_referential_property_terminates(tmp_path):
+    """A property that expands to itself plus extra text must not grow forever."""
+    import signal
+
+    def _timeout(signum, frame):
+        raise TimeoutError("property resolution did not terminate")
+
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <x>${x}x</x>
+    <a>${b}x</a>
+    <b>${a}y</b>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${x}</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>com.example</groupId>
+      <artifactId>${a}</artifactId>
+    </dependency>
+  </dependencies>
+</project>""",
+        encoding="utf-8",
+    )
+    old = signal.signal(signal.SIGALRM, _timeout)
+    signal.alarm(5)
+    try:
+        res = extract_package_manifest(pom)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert len(res["nodes"]) == 1
