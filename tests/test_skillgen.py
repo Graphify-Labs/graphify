@@ -292,6 +292,29 @@ def test_descriptions_are_unified():
         assert "clustered communities" not in body, f"[{key}] kept old wording"
 
 
+def test_step5_requires_full_member_read_before_labeling():
+    """#2101: a head slice of a large community's node labels routinely names
+    only its minority theme, since member order is extraction order, not
+    relevance. Step 5 must say to read the full list and must allow a
+    compound name when the full list turns out to span unrelated topics.
+    """
+    platforms = gen.load_platforms()
+    for key, p in platforms.items():
+        body = gen.render(p)[0].content
+        assert "read its FULL node-label list before naming it, never a head slice" in body, (
+            f"[{key}] missing the full-list requirement"
+        )
+        assert 'use a compound name ("Topic A + Topic B")' in body, (
+            f"[{key}] missing the compound-name allowance for mixed communities"
+        )
+        assert "journal/session-log corpora" in body, (
+            f"[{key}] missing the narrative-adjacency call out"
+        )
+        assert "look at its node labels and write a 2-5 word" not in body, (
+            f"[{key}] kept the old sampling-prone Step 5 wording"
+        )
+
+
 def test_windows_launcher_recovers_registered_python(tmp_path):
     import os
     import shutil
