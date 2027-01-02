@@ -139,6 +139,33 @@ def test_gomod_parses_module_and_requires(tmp_path):
     assert "pkg_github_com_x_y" in deps and "pkg_github_com_a_b" in deps
 
 
+def test_gomod_empty_require_block_does_not_swallow_following_blocks(tmp_path):
+    p = _write(tmp_path / "go.mod",
+               "module example.com/app\n\ngo 1.22\n\nrequire ()\n\n"
+               "exclude (\n\texample.com/excluded v1.0.0\n)\n\n"
+               "replace (\n\texample.com/old v1.0.0 => example.com/new v2.0.0\n)\n")
+    r = extract_package_manifest(p)
+    assert _pkg_nodes(r)[0]["label"] == "example.com/app"
+    assert r["edges"] == []
+
+
+def test_gomod_single_line_require_block_and_inline_close(tmp_path):
+    p = _write(tmp_path / "go.mod",
+               "module example.com/app\n\ngo 1.22\n\n"
+               "require ( example.com/single v1.2.3 )\n\n"
+               "exclude (\n\texample.com/excluded v1.0.0\n)\n\n"
+               "require ( // deps (core)\n\texample.com/commented v0.1.0\n"
+               "\texample.com/last v2.0.0)\n\n"
+               "replace (\n\texample.com/old v1.0.0 => example.com/new v2.0.0\n)\n")
+    r = extract_package_manifest(p)
+    deps = {e["target"] for e in r["edges"] if e["relation"] == "depends_on"}
+    assert deps == {
+        "pkg_example_com_single",
+        "pkg_example_com_commented",
+        "pkg_example_com_last",
+    }
+
+
 def test_pom_parses_artifact_and_deps(tmp_path):
     p = _write(tmp_path / "pom.xml",
                '<project xmlns="http://maven.apache.org/POM/4.0.0">\n'
