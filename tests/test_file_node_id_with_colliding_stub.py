@@ -70,6 +70,7 @@ def test_file_node_keeps_its_edges_when_a_stub_shares_its_id(tmp_path):
     import shutil
     from pathlib import Path
 
+    from graphify.paths import GRAPHIFY_OUT_NAME
     from graphify.watch import _rebuild_code
 
     package = Path(__file__).resolve().parent.parent / "graphify"
@@ -77,7 +78,7 @@ def test_file_node_keeps_its_edges_when_a_stub_shares_its_id(tmp_path):
         shutil.copy(package / name, tmp_path / name)
     assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
 
-    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    graph = json.loads((tmp_path / GRAPHIFY_OUT_NAME / "graph.json").read_text(encoding="utf-8"))
     links = graph.get("links", graph.get("edges", []))
     file_ids = {
         n["id"] for n in graph["nodes"]
