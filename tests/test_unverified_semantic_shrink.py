@@ -16,8 +16,8 @@ import pytest
 import graphify.__main__ as mainmod
 from graphify.build import build_merge, merge_raw_extraction
 import graphify.llm as llmmod
-from graphify.cli import _node_counts_by_source, _shrink_is_self_explained
-from graphify.export import existing_graph_node_counts_by_source
+from graphify.cli import _node_ids_by_source, _shrink_is_self_explained
+from graphify.export import existing_graph_node_counts_by_source, existing_graph_node_ids_by_source
 
 
 def _sem_node(sf: str, name: str) -> dict:
@@ -654,18 +654,20 @@ def test_shrink_is_self_explained_rejects_a_masked_unflagged_loss():
     what the #3203 guard exists to catch. The per source check must refuse:
     a.py shrank and is not one of the flagged sources."""
     unverified_shrink = {"README.md": (3, 1)}
-    old_counts = {"README.md": 3, "a.py": 7}
-    new_counts = {"README.md": 1, "a.py": 5, "new_file.py": 2}
-    assert _shrink_is_self_explained(unverified_shrink, old_counts, new_counts) is False
+    old_ids = {"README.md": {"r0", "r1", "r2"}, "a.py": {f"a{i}" for i in range(7)}}
+    new_ids = {"README.md": {"r0"}, "a.py": {f"a{i}" for i in range(5)},
+               "new_file.py": {"n0", "n1"}}
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is False
 
 
 def test_shrink_is_self_explained_accepts_a_genuinely_self_explained_shrink():
     """The positive case the #3412 exemption exists for: only the flagged
     file's count went down, nothing else in the corpus shrank at all."""
     unverified_shrink = {"README.md": (3, 1)}
-    old_counts = {"README.md": 3, "a.py": 7}
-    new_counts = {"README.md": 1, "a.py": 7}
-    assert _shrink_is_self_explained(unverified_shrink, old_counts, new_counts) is True
+    a_ids = {f"a{i}" for i in range(7)}
+    old_ids = {"README.md": {"r0", "r1", "r2"}, "a.py": a_ids}
+    new_ids = {"README.md": {"r0"}, "a.py": a_ids}
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is True
 
 
 def test_shrink_is_self_explained_accepts_unflagged_growth_not_just_equality():
@@ -673,18 +675,46 @@ def test_shrink_is_self_explained_accepts_unflagged_growth_not_just_equality():
     (e.g. new content appended during the same run) is not itself suspicious
     and must not re-arm a guard that would otherwise release."""
     unverified_shrink = {"README.md": (3, 1)}
-    old_counts = {"README.md": 3, "a.py": 7}
-    new_counts = {"README.md": 1, "a.py": 9}
-    assert _shrink_is_self_explained(unverified_shrink, old_counts, new_counts) is True
+    a_ids = {f"a{i}" for i in range(7)}
+    old_ids = {"README.md": {"r0", "r1", "r2"}, "a.py": a_ids}
+    new_ids = {"README.md": {"r0"}, "a.py": a_ids | {"a7", "a8"}}
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is True
 
 
-def test_node_counts_by_source_groups_a_plain_node_list():
+def test_shrink_is_self_explained_rejects_a_swap_hidden_behind_an_equal_count():
+    """Review finding on #3412: an unflagged source's node count alone cannot
+    tell a genuine loss apart from that same source losing old nodes and
+    gaining an equal number of unrelated new ones this run. a.py keeps its
+    count at 7 (old count == new count) but two of its old ids (a5, a6) are
+    gone, replaced by two ids (a7, a8) that were never there before -- a real
+    loss a count comparison would silently wave through."""
+    unverified_shrink = {"README.md": (3, 1)}
+    old_ids = {"README.md": {"r0", "r1", "r2"}, "a.py": {f"a{i}" for i in range(7)}}
+    new_ids = {"README.md": {"r0"},
+               "a.py": {f"a{i}" for i in range(5)} | {"a7", "a8"}}
+    assert len(old_ids["a.py"]) == len(new_ids["a.py"]) == 7
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is False
+
+
+def test_shrink_is_self_explained_rejects_a_loss_hidden_in_the_no_source_file_bucket():
+    """Review finding on #3412: nodes with no source_file share one bucket
+    keyed by the empty string. A loss among them, masked by an equal number
+    of unrelated new no-source_file nodes landing this run, must be caught
+    the same way a named source's loss is."""
+    unverified_shrink = {"README.md": (3, 1)}
+    old_ids = {"README.md": {"r0", "r1", "r2"}, "": {"c0", "c1", "c2"}}
+    new_ids = {"README.md": {"r0"}, "": {"c0", "c3", "c4"}}
+    assert len(old_ids[""]) == len(new_ids[""]) == 3
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is False
+
+
+def test_node_ids_by_source_groups_a_plain_node_list():
     nodes = [
         {"id": "a1", "source_file": "a.py"},
         {"id": "a2", "source_file": "a.py"},
         {"id": "b1", "source_file": "b.py"},
     ]
-    assert _node_counts_by_source(nodes) == {"a.py": 2, "b.py": 1}
+    assert _node_ids_by_source(nodes) == {"a.py": {"a1", "a2"}, "b.py": {"b1"}}
 
 
 def test_existing_graph_node_counts_by_source_groups_an_existing_graph(tmp_path):
@@ -696,14 +726,26 @@ def test_existing_graph_node_counts_by_source_groups_an_existing_graph(tmp_path)
     assert existing_graph_node_counts_by_source(gp) == {"doc.md": 3, "other.md": 1}
 
 
+def test_existing_graph_node_ids_by_source_groups_an_existing_graph(tmp_path):
+    gp = tmp_path / "graphify-out" / "graph.json"
+    _write_graph(
+        gp,
+        [_sem_node("doc.md", f"n{i}") for i in range(3)] + [_sem_node("other.md", "n0")],
+    )
+    assert existing_graph_node_ids_by_source(gp) == {
+        "doc.md": {"doc_md_n0", "doc_md_n1", "doc_md_n2"},
+        "other.md": {"other_md_n0"},
+    }
+
+
 def test_shrink_is_self_explained_refuses_when_corpus_is_only_the_flagged_file():
     """A corpus whose only tracked source is the flagged one gives the
     exemption nothing real to verify against, so it must stay refused even
     though no OTHER source technically shrank (#5083)."""
     unverified_shrink = {"README.md": (3, 1)}
-    old_counts = {"README.md": 3}
-    new_counts = {"README.md": 1}
-    assert _shrink_is_self_explained(unverified_shrink, old_counts, new_counts) is False
+    old_ids = {"README.md": {"r0", "r1", "r2"}}
+    new_ids = {"README.md": {"r0"}}
+    assert _shrink_is_self_explained(unverified_shrink, old_ids, new_ids) is False
 
 
 def test_shrink_has_cached_replay_detects_an_overlapping_flagged_source(tmp_path):

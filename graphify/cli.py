@@ -750,57 +750,65 @@ def _stamped_manifest_files(
     }
 
 
-def _node_counts_by_source(nodes) -> dict:
-    """Per-``source_file`` node counts from an iterable of node attribute dicts.
+def _node_ids_by_source(nodes) -> dict:
+    """Per-``source_file`` node id sets from an iterable of node attribute dicts.
 
-    Accepts a plain list of node dicts (the raw ``--no-cluster`` path) or the
-    attribute dicts from ``G.nodes(data=True)`` (the clustered path) — both
-    expose ``source_file`` the same way, as a plain dict key. Builds the NEW
-    side of the #3412 self-explained shrink exemption's per-source comparison;
-    the OLD side comes from
-    :func:`graphify.export.existing_graph_node_counts_by_source` (#3412 review).
+    The NEW side of the #3412 self-explained shrink exemption's per-source
+    comparison (review finding): a plain count, unlike an id set, cannot tell
+    a genuine loss in an unflagged source apart from that same source simply
+    swapping an old node for an equal number of new ones this run. See
+    :func:`_shrink_is_self_explained`; the OLD side comes from
+    :func:`graphify.export.existing_graph_node_ids_by_source`.
     """
-    counts: dict[str, int] = {}
+    ids: dict[str, set] = {}
     for n in nodes:
-        sf = (n.get("source_file") if isinstance(n, dict) else None) or ""
-        counts[sf] = counts.get(sf, 0) + 1
-    return counts
+        if not isinstance(n, dict) or n.get("id") is None:
+            continue
+        sf = n.get("source_file") or ""
+        ids.setdefault(sf, set()).add(n["id"])
+    return ids
 
 
-def _shrink_is_self_explained(unverified_shrink, old_counts_by_source, new_counts_by_source) -> bool:
-    """Is every source whose node count went down one of the flagged files?
+def _shrink_is_self_explained(unverified_shrink, old_ids_by_source, new_ids_by_source) -> bool:
+    """Did every unflagged source keep every node id it had before?
 
     The #3203 guard exists because an unverified per-file drop could be
     masking a loss somewhere else in the graph that the guard cannot see.
-    When nothing OUTSIDE the flagged files lost any nodes, there is nothing
+    When nothing OUTSIDE the flagged files lost any node, there is nothing
     left for the guard to be worried about, so a write that would otherwise
     be refused can proceed (#3412).
 
-    Checked per source, not as one net total (#3412 review): comparing only
-    the graph's net shrink against the flagged files' own reported drop lets
-    unrelated growth elsewhere (a new file, more AST nodes) mask a genuine,
-    unflagged loss. Requiring that no unflagged source shrank at all closes
-    that gap regardless of what grew elsewhere, since growth can no longer
-    cancel out an unrelated loss in a per-source comparison the way it could
-    in a sum.
+    Checked per source by node id, not by count (#3412 review): a per-source
+    COUNT comparison lets a genuine loss in an unflagged source hide behind an
+    equal number of unrelated new nodes landing in that same source this run,
+    since the count alone cannot tell "nothing happened" apart from "some
+    nodes were swapped for others". Requiring that every id an unflagged
+    source had before is still present now closes that gap: a swap always
+    leaves at least one old id missing, which this catches even when the
+    count stayed the same or grew. Nodes with no source_file share one
+    bucket keyed by the empty string same as the count based helpers, so a
+    loss hidden there is caught the same way as any named source's.
 
     Requires at least one real, unflagged source to check: a corpus whose
     ONLY tracked source is a flagged one gives this exemption nothing to
-    verify against, since the flagged files' own (already-distrusted) counts
+    verify against, since the flagged files' own (already-distrusted) ids
     would be the sole signal. Staying armed there matters most for a single
     degraded semantic-cache entry (#5083): the guard marking it ``partial``
     and keeping the existing graph untouched is what gets it freshly
     re-extracted on the next run, instead of the degraded result being
     written straight into the graph and then replayed from cache forever.
     """
-    if not unverified_shrink or not isinstance(old_counts_by_source, dict):
+    if not unverified_shrink or not isinstance(old_ids_by_source, dict):
         return False
     flagged = set(unverified_shrink)
-    unflagged = {source: old_n for source, old_n in old_counts_by_source.items()
+    unflagged = {source: old_ids for source, old_ids in old_ids_by_source.items()
                  if source not in flagged}
     if not unflagged:
         return False
-    return all(new_counts_by_source.get(source, 0) >= old_n for source, old_n in unflagged.items())
+    return all(
+        old_ids <= new_ids_by_source.get(source, set())
+        for source, old_ids in unflagged.items()
+    )
 
 
 def _path_key_under(value, target) -> str:
@@ -6503,7 +6511,7 @@ def dispatch_command(cmd: str) -> None:
             from graphify.export import (
                 backup_if_protected as _backup,
                 existing_graph_node_count as _existing_graph_node_count,
-                existing_graph_node_counts_by_source as _existing_graph_node_counts_by_source,
+                existing_graph_node_ids_by_source as _existing_graph_node_ids_by_source,
             )
             if (
                 incremental_mode
@@ -6641,13 +6649,13 @@ def dispatch_command(cmd: str) -> None:
                     )
                     and _shrink_is_self_explained(
                         _unverified_shrink_detail,
-                        _existing_graph_node_counts_by_source(graph_json_path),
-                        _node_counts_by_source(merged["nodes"]),
+                        _existing_graph_node_ids_by_source(graph_json_path),
+                        _node_ids_by_source(merged["nodes"]),
                     )
                 ):
-                    # #3412: the flagged files' own reported counts already
-                    # account for the entire net shrink, so nothing outside
-                    # them went unaccounted for; let the write through.
+                    # #3412: every id outside the flagged files is still
+                    # present, so nothing outside them went unaccounted for;
+                    # let the write through.
                     _malformed = _shrinks = False
                 if _malformed or _shrinks:
                     _detail = (
@@ -6842,7 +6850,7 @@ def dispatch_command(cmd: str) -> None:
         _force_write = cli_allow_partial or not _extraction_incomplete
         if not _force_write:
             from graphify.export import (
-                existing_graph_node_counts_by_source as _existing_graph_node_counts_by_source,
+                existing_graph_node_ids_by_source as _existing_graph_node_ids_by_source,
             )
             _unverified_shrink_detail = (
                 G.graph.get("_unverified_semantic_shrink") if hasattr(G, "graph") else None
@@ -6851,13 +6859,14 @@ def dispatch_command(cmd: str) -> None:
                 _unverified_shrink_detail, _cached_semantic_paths, target,
             ) and _shrink_is_self_explained(
                 _unverified_shrink_detail,
-                _existing_graph_node_counts_by_source(graph_json_path),
-                _node_counts_by_source(data for _, data in G.nodes(data=True)),
+                _existing_graph_node_ids_by_source(graph_json_path),
+                _node_ids_by_source({"id": node_id, "source_file": attrs.get("source_file")}
+                                     for node_id, attrs in G.nodes(data=True)),
             ):
-                # #3412: the flagged files' own reported counts already
-                # account for the entire net shrink, so nothing outside them
-                # went unaccounted for; let the write through instead of
-                # falling back to to_json's coarse node-count guard.
+                # #3412: the flagged files' own reported ids already account
+                # for the entire net shrink, so nothing outside them went
+                # unaccounted for; let the write through instead of falling
+                # back to to_json's coarse node-count guard.
                 _force_write = True
         _dedup_shrink_counts: tuple[int, int] | None = None
         if (
