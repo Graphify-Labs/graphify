@@ -317,11 +317,14 @@ def _parse_pom(text: str) -> dict | None:
         if value and value.strip():
             props.setdefault(key, value.strip())
 
+    _MAX_EXPANDED_LEN = 4096
+    resolved_cache: dict[tuple[str, frozenset[str]], str] = {}
+
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
 
-        def expand(text: str, active: frozenset) -> str:
+        def expand(text: str, active: frozenset[str]) -> str:
             def replace(m: "re.Match[str]") -> str:
                 key = m.group(1)
                 if key not in props or key in active:
@@ -329,9 +332,18 @@ def _parse_pom(text: str) -> dict | None:
                     # back to itself (directly or through others) is left
                     # unresolved instead of expanding forever.
                     return m.group(0)
-                return expand(props[key], active | {key})
+                cache_key = (key, active)
+                cached = resolved_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                expanded = expand(props[key], active | {key})
+                if len(expanded) > _MAX_EXPANDED_LEN:
+                    expanded = m.group(0)
+                resolved_cache[cache_key] = expanded
+                return expanded
 
-            return re.sub(r"\$\{([^}]+)\}", replace, text)
+            out = re.sub(r"\$\{([^}]+)\}", replace, text)
+            return text if len(out) > _MAX_EXPANDED_LEN else out
 
         return expand(value.strip(), frozenset()).strip()
 
@@ -339,6 +351,7 @@ def _parse_pom(text: str) -> dict | None:
     if not aid:
         return None
     props["project.artifactId"] = aid
+    resolved_cache.clear()
     gid = _resolve(gid)
     version = _resolve(version)
     name = f"{gid}:{aid}" if gid else aid

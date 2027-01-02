@@ -406,10 +406,7 @@ def test_pom_property_cycle_in_artifact_id_terminates(tmp_path):
 
 def test_pom_growing_self_referential_property_terminates(tmp_path):
     """A property that expands to itself plus extra text must not grow forever."""
-    import signal
-
-    def _timeout(signum, frame):
-        raise TimeoutError("property resolution did not terminate")
+    from concurrent.futures import ThreadPoolExecutor
 
     pom = tmp_path / "pom.xml"
     pom.write_text(
@@ -430,11 +427,26 @@ def test_pom_growing_self_referential_property_terminates(tmp_path):
 </project>""",
         encoding="utf-8",
     )
-    old = signal.signal(signal.SIGALRM, _timeout)
-    signal.alarm(5)
-    try:
-        res = extract_package_manifest(pom)
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        res = pool.submit(extract_package_manifest, pom).result(timeout=5)
+    assert len(res["nodes"]) == 1
+
+
+def test_pom_exponential_property_chain_terminates(tmp_path):
+    """Nested doubling property references must not expand exponentially."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    lines = ["    <p0>aa</p0>"]
+    for i in range(1, 31):
+        lines.append(f"    <p{i}>${{p{i - 1}}}${{p{i - 1}}}</p{i}>")
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        "<project>\n  <properties>\n"
+        + "\n".join(lines)
+        + "\n  </properties>\n  <groupId>com.example</groupId>\n"
+        + "  <artifactId>${p30}</artifactId>\n</project>",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        res = pool.submit(extract_package_manifest, pom).result(timeout=5)
     assert len(res["nodes"]) == 1
