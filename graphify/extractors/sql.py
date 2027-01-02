@@ -1202,16 +1202,22 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # (e.g. Firebird COMPUTED BY columns push constraints out of the tree entirely).
     # Snapshot after tree walk so we don't re-emit edges already captured above.
     emitted = {(e["source"], e["target"]) for e in edges if e["relation"] == "references"}
+    block_end = re.compile(r"\n(?:CREATE|SET\s+TERM|ALTER)\s", re.IGNORECASE)
+    references = re.compile(r"\bREFERENCES\s+([\w$]+)", re.IGNORECASE)
+    previous_start = 0
+    tbl_line = 1
     for m in re.finditer(r"CREATE\s+TABLE\s+([\w$]+)\s*\(", src_text, re.IGNORECASE):
         tbl_name = m.group(1)
         tbl_nid = table_nids.get(_norm_ident(tbl_name))
         if tbl_nid is None:
             continue
-        tbl_line = src_text[: m.start()].count("\n") + 1
-        tail = src_text[m.start():]
-        end = re.search(r"(?:^|\n)(?:CREATE|SET\s+TERM|ALTER)\s", tail[1:], re.IGNORECASE)
-        block = tail[: end.start() + 1] if end else tail
-        for rm in re.finditer(r"\bREFERENCES\s+([\w$]+)", block, re.IGNORECASE):
+        # Matches advance in source order. Count each newline once and
+        # search the original text without slicing off the remaining schema.
+        tbl_line += src_text.count("\n", previous_start, m.start())
+        previous_start = m.start()
+        end = block_end.search(src_text, m.start() + 1)
+        limit = end.start() if end else len(src_text)
+        for rm in references.finditer(src_text, m.start(), limit):
             ref_name = rm.group(1)
             ref_nid = table_nids.get(_norm_ident(ref_name)) or _ref_stub(ref_name)
             if (tbl_nid, ref_nid) not in emitted:
