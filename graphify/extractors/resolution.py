@@ -4127,9 +4127,50 @@ def _python_call_identifier(node, source: bytes) -> str | None:
     return None
 
 
+def _python_literal_boolean(node, values: dict[int, bool | None]) -> bool | None:
+    """Read Boolean literals through grouping, not, and short-circuit operators."""
+    pending = [node]
+    while pending:
+        current = pending[-1]
+        if current.id in values:
+            pending.pop()
+            continue
+        kind = current.type
+        operand = None
+        if kind == "parenthesized_expression":
+            children = [child for child in current.named_children if child.type != "comment"]
+            if len(children) == 1:
+                operand = children[0]
+        elif kind == "not_operator":
+            operand = current.child_by_field_name("argument")
+        elif kind == "boolean_operator":
+            operand = current.child_by_field_name("left")
+        value = kind == "true" if kind in ("true", "false") else None
+        if operand is not None:
+            if operand.id not in values:
+                pending.append(operand)
+                continue
+            value = values[operand.id]
+        if value is not None and kind == "not_operator":
+            value = not value
+        if value is not None and kind == "boolean_operator":
+            operator = current.child_by_field_name("operator")
+            if operator is not None and operator.type == ("and" if value else "or"):
+                right = current.child_by_field_name("right")
+                if right is not None and right.id not in values:
+                    pending.append(right)
+                    continue
+                value = values[right.id] if right is not None else None
+        values[current.id] = value
+        pending.pop()
+    return values[node.id]
+
+
 def _python_eager_calls(nodes, source: bytes):
     """Bare calls in straight-line expressions and definition-time expressions."""
     pending = list(nodes)
+    # Reuse truth facts as the eager walk descends a chain of Boolean operands.
+    boolean_values: dict[int, bool | None] = {}
     while pending:
         node = pending.pop()
         if node.type in (
@@ -4143,19 +4184,18 @@ def _python_eager_calls(nodes, source: bytes):
             if condition is None:
                 continue
             pending.append(condition)
-            while condition.type == "parenthesized_expression" and condition.named_child_count == 1:
-                condition = condition.named_children[0]
+            value = _python_literal_boolean(condition, boolean_values)
             if node.type == "boolean_operator":
                 operator = node.child_by_field_name("operator")
-                if operator is not None and (condition.type, operator.type) in (("true", "and"), ("false", "or")):
+                if value is not None and operator is not None and operator.type == ("and" if value else "or"):
                     right = node.child_by_field_name("right")
                     if right is not None:
                         pending.append(right)
                 continue
             branch = None
-            if condition.type == "true":
+            if value is True:
                 branch = node.child_by_field_name("consequence")
-            elif condition.type == "false":
+            elif value is False:
                 alternatives = node.children_by_field_name("alternative")
                 if len(alternatives) == 1 and alternatives[0].type == "else_clause":
                     branch = alternatives[0].child_by_field_name("body")
