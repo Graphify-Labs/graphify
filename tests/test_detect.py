@@ -4715,6 +4715,63 @@ def test_detect_prunes_sibling_linked_worktree(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_detect_graphifyignore_reinclude_keeps_sibling_linked_worktree(tmp_path):
+    """A .graphifyignore ! re-include naming the worktree wins over the #4683 prune (#6156)."""
+    ws, _app, _wt = _git_workspace_with_worktree(tmp_path)
+    (ws / ".graphifyignore").write_text("!app-feature/\n", encoding="utf-8")
+    result = detect(ws)
+    all_files = as_posix_list(f for files in result["files"].values() for f in files)
+    assert any("app/src/a.py" in f for f in all_files), "main checkout was dropped"
+    assert any("app-feature/src/a.py" in f for f in all_files), "re-included worktree was pruned"
+    assert not any("app-feature" in p for p in result["pruned_noise_dirs"])
+    assert not detect_mod.ignored_predicate(ws)(ws / "app-feature" / "src" / "a.py")
+    assert not detect_mod.ignored_predicate(ws)(ws / "app-feature")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_detect_gitignore_reinclude_does_not_keep_linked_worktree(tmp_path):
+    """Only .graphifyignore/--exclude count; a .gitignore ! cannot opt a worktree in (#6156)."""
+    ws, _app, _wt = _git_workspace_with_worktree(tmp_path)
+    (ws / ".gitignore").write_text("!app-feature/\n", encoding="utf-8")
+    result = detect(ws)
+    all_files = as_posix_list(f for files in result["files"].values() for f in files)
+    assert not any("app-feature/" in f for f in all_files), "gitignore re-include should not override prune"
+    assert any("app-feature" in p for p in result["pruned_noise_dirs"])
+    assert detect_mod.ignored_predicate(ws)(ws / "app-feature" / "src" / "a.py")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_detect_exclude_reinclude_keeps_sibling_linked_worktree(tmp_path):
+    """An --exclude ! re-include naming the worktree keeps it (#6156)."""
+    ws, _app, _wt = _git_workspace_with_worktree(tmp_path)
+    result = detect(ws, extra_excludes=["!app-feature/"])
+    all_files = as_posix_list(f for files in result["files"].values() for f in files)
+    assert any("app-feature/src/a.py" in f for f in all_files), "exclude re-include was ignored"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_detect_later_positive_graphifyignore_rule_still_prunes_worktree(tmp_path):
+    """Last-match-wins: a later positive rule overrides the earlier ! re-include (#6156)."""
+    ws, _app, _wt = _git_workspace_with_worktree(tmp_path)
+    (ws / ".graphifyignore").write_text("!app-feature/\napp-feature/\n", encoding="utf-8")
+    result = detect(ws)
+    all_files = as_posix_list(f for files in result["files"].values() for f in files)
+    assert not any("app-feature/" in f for f in all_files)
+    assert detect_mod.ignored_predicate(ws)(ws / "app-feature" / "src" / "a.py")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_detect_graphifyignore_reinclude_beats_earlier_positive_rule(tmp_path):
+    """A later ! re-include overrides an earlier exclusion of the worktree (#6156)."""
+    ws, _app, _wt = _git_workspace_with_worktree(tmp_path)
+    (ws / ".graphifyignore").write_text("app-feature/\n!app-feature/\n", encoding="utf-8")
+    result = detect(ws)
+    all_files = as_posix_list(f for files in result["files"].values() for f in files)
+    assert any("app-feature/src/a.py" in f for f in all_files)
+    assert not detect_mod.ignored_predicate(ws)(ws / "app-feature" / "src" / "a.py")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_detect_indexes_worktree_as_scan_root(tmp_path):
     """Scanning the linked worktree itself still indexes it (#4683)."""
     _ws, _app, wt = _git_workspace_with_worktree(tmp_path)

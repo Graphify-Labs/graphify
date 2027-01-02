@@ -29,6 +29,7 @@ def test_predicate_matches_scan_for_linked_worktree(tmp_path):
     assert source.resolve() in files
     assert linked_source.resolve() not in files
     assert ignored_predicate(tmp_path)(linked_source)
+    assert ignored_predicate(tmp_path)(linked)
     # Scanning the linked copy itself is intentional, and a main checkout
     # outside the scan root must not suppress its only scanned copy.
     assert not ignored_predicate(linked)(linked_source)
