@@ -318,34 +318,44 @@ def _parse_pom(text: str) -> dict | None:
             props.setdefault(key, value.strip())
 
     _MAX_EXPANDED_LEN = 4096
-    resolved_cache: dict[tuple[str, frozenset[str]], str] = {}
+    resolved_cache: dict[str, str] = {}
 
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
 
-        def expand(text: str, active: frozenset[str]) -> str:
+        def expand(text: str, active: frozenset[str]) -> tuple[str, bool]:
+            hit_cycle = False
+
             def replace(m: "re.Match[str]") -> str:
+                nonlocal hit_cycle
                 key = m.group(1)
-                if key not in props or key in active:
-                    # Unknown properties stay as written; a property that refers
-                    # back to itself (directly or through others) is left
-                    # unresolved instead of expanding forever.
+                if key not in props:
                     return m.group(0)
-                cache_key = (key, active)
-                cached = resolved_cache.get(cache_key)
+                if key in active or len(active) >= 100:
+                    # A property that refers back to itself (directly or through
+                    # others) is left unresolved instead of expanding forever.
+                    hit_cycle = True
+                    return m.group(0)
+                cached = resolved_cache.get(key)
                 if cached is not None:
                     return cached
-                expanded = expand(props[key], active | {key})
+                expanded, sub_cycle = expand(props[key], active | {key})
                 if len(expanded) > _MAX_EXPANDED_LEN:
                     expanded = m.group(0)
-                resolved_cache[cache_key] = expanded
+                if sub_cycle:
+                    hit_cycle = True
+                else:
+                    resolved_cache[key] = expanded
                 return expanded
 
             out = re.sub(r"\$\{([^}]+)\}", replace, text)
-            return text if len(out) > _MAX_EXPANDED_LEN else out
+            if len(out) > _MAX_EXPANDED_LEN:
+                return text, hit_cycle
+            return out, hit_cycle
 
-        return expand(value.strip(), frozenset()).strip()
+        resolved, _ = expand(value.strip(), frozenset())
+        return resolved.strip()
 
     aid = _resolve(aid)
     if not aid:

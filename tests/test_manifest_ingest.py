@@ -450,3 +450,26 @@ def test_pom_exponential_property_chain_terminates(tmp_path):
     with ThreadPoolExecutor(max_workers=1) as pool:
         res = pool.submit(extract_package_manifest, pom).result(timeout=5)
     assert len(res["nodes"]) == 1
+
+
+def test_parse_pom_diamond_properties_linear_time(tmp_path):
+    # 30-level diamond would take 2^30 expansions without path-independent memoization
+    props_xml = ["<p0>leaf</p0>"]
+    for i in range(1, 31):
+        props_xml.append(f"<p{i}>${{p{i-1}}}-${{p{i-1}}}</p{i}>")
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        "<project>"
+        "<groupId>com.example</groupId>"
+        "<artifactId>${p30}</artifactId>"
+        f"<properties>{''.join(props_xml)}</properties>"
+        "</project>",
+        encoding="utf-8",
+    )
+    import concurrent.futures
+    from graphify.manifest_ingest import _parse_pom
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_parse_pom, pom.read_text(encoding="utf-8"))
+        result = fut.result(timeout=2.0)
+    assert result is not None
+    assert result["name"].startswith("com.example:")
