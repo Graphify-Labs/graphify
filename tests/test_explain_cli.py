@@ -1,6 +1,7 @@
 """Regression tests for `graphify explain` arrow direction (#853)."""
 from __future__ import annotations
 import json
+import pytest
 import graphify.__main__ as mainmod
 from graphify.cli import EXIT_AMBIGUOUS
 
@@ -423,3 +424,41 @@ def test_explain_double_colon_label_not_hijacked_by_a_coincidental_path_match(mo
     out = _run(monkeypatch, p, "mylib::Bar", capsys)
     assert "Ambiguous" not in out
     assert "ID:        mylib_bar" in out
+
+
+@pytest.mark.parametrize(
+    ("cmd", "prefix"),
+    [
+        ("path", ["graphify", "path", "a", "b"]),
+        ("explain", ["graphify", "explain", "a"]),
+        ("section", ["graphify", "section", "heading"]),
+    ],
+)
+def test_path_explain_section_reject_missing_graph_flag_value(monkeypatch, capsys, cmd, prefix):
+    import sys
+    from graphify.cli import dispatch_command
+
+    for extra in (["--graph"], ["--graph", ""], ["--graph="]):
+        monkeypatch.setattr(sys, "argv", [*prefix, *extra])
+        with pytest.raises(SystemExit) as exc:
+            dispatch_command(cmd)
+        assert exc.value.code == 1
+        assert "error: --graph requires a path" in capsys.readouterr().err
+
+
+def test_section_rejects_missing_and_invalid_max_chars(monkeypatch, capsys):
+    import sys
+    from graphify.cli import dispatch_command
+
+    for extra in (["--max-chars"], ["--max-chars", ""], ["--max-chars="]):
+        monkeypatch.setattr(sys, "argv", ["graphify", "section", "heading", *extra])
+        with pytest.raises(SystemExit) as exc:
+            dispatch_command("section")
+        assert exc.value.code == 1
+        assert "error: --max-chars requires a value" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "section", "heading", "--max-chars=bad"])
+    with pytest.raises(SystemExit) as exc:
+        dispatch_command("section")
+    assert exc.value.code == 1
+    assert "error: --max-chars needs an integer" in capsys.readouterr().err
