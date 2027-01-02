@@ -160,7 +160,7 @@ def test_reexec_waits_and_propagates_exit_code_on_windows(monkeypatch):
         returncode = 3
 
     def _run(argv, env=None, **kw):
-        seen["argv"], seen["env"] = argv, env
+        seen["argv"], seen["env"], seen["kw"] = argv, env, kw
         return _Done()
 
     monkeypatch.setattr(subprocess, "run", _run)
@@ -171,4 +171,52 @@ def test_reexec_waits_and_propagates_exit_code_on_windows(monkeypatch):
         assert e.code == 3
     else:
         raise AssertionError("must exit with the child's return code")
-    assert seen == {"argv": ["py", "-m", "graphify", "extract", "."], "env": {"PYTHONHASHSEED": "0"}}
+    assert seen["argv"] == ["py", "-m", "graphify", "extract", "."]
+    assert seen["env"] == {"PYTHONHASHSEED": "0"}
+    assert seen["kw"].get("creationflags") == 0x08000000
+
+
+def test_reexec_suppresses_the_popup_console_on_windows(monkeypatch):
+    """#5734: a console subsystem launcher started from a console less (GUI)
+    host gets a console allocated for it by Windows, and a plain
+    subprocess.run for the re-exec child would let it pop a second, visible,
+    useless window of its own for the whole rebuild. The Windows branch must
+    pass CREATE_NO_WINDOW so the child never does, matching the treatment
+    hooks.py already gives the post commit hook launcher and llm.py already
+    gives each `claude -p` batch spawn.
+
+    Uses the literal 0x08000000, not subprocess.CREATE_NO_WINDOW: that
+    attribute only exists on Windows, and this test exercises the Windows
+    branch on whatever POSIX box CI uses."""
+    import subprocess
+    import graphify.__main__ as mainmod
+
+    class _Done:
+        returncode = 0
+
+    captured = {}
+
+    def _run(argv, env=None, **kw):
+        captured.update(kw)
+        return _Done()
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    monkeypatch.setattr(mainmod.os, "execvpe", lambda *a: (_ for _ in ()).throw(AssertionError("execvpe used on Windows")))
+    try:
+        mainmod._reexec(["py", "-m", "graphify", "update", "."], {"PYTHONHASHSEED": "0"}, windows=True)
+    except SystemExit:
+        pass
+    assert captured.get("creationflags") == 0x08000000, (
+        "the re-exec child on Windows must pass CREATE_NO_WINDOW so a console "
+        "less (GUI) host never sees a second, empty popup console window"
+    )
+
+
+def test_reexec_does_not_pass_creationflags_on_posix(monkeypatch):
+    """CREATE_NO_WINDOW is a Windows only creation flag -- os.execvpe on
+    POSIX takes no such argument, and must not be asked to."""
+    import graphify.__main__ as mainmod
+    calls = []
+    monkeypatch.setattr(mainmod.os, "execvpe", lambda *a, **kw: calls.append((a, kw)))
+    mainmod._reexec(["py", "-m", "graphify", "update", "."], {"PYTHONHASHSEED": "0"}, windows=False)
+    assert calls == [(("py", ["py", "-m", "graphify", "update", "."], {"PYTHONHASHSEED": "0"}), {})]
