@@ -25,7 +25,7 @@ from graphify.extractors.markdown import (
     _html_comment_opens,
     _split_frontmatter,
 )
-from graphify.rcfile import get_language_overrides, load_graphifyrc
+from graphify.rcfile import load_language_overrides
 from graphify.security import redact_secrets, sanitize_label
 
 DEFAULT_MAX_CHARS = 8000
@@ -114,14 +114,9 @@ def section_root(gp: Path) -> Path:
     return root
 
 
-def _language_overrides(root: Path | None = None) -> dict[str, str]:
-    if root is not None:
-        try:
-            langs = load_graphifyrc(Path(root)).get("languages")
-            return dict(langs) if isinstance(langs, dict) else {}
-        except (ValueError, OSError):
-            return {}
-    return get_language_overrides()
+def _language_overrides(root: Path | None) -> dict[str, str]:
+    # An in-memory graph without a root has no project configuration.
+    return load_language_overrides(root) if root is not None else {}
 
 
 def is_section_node(
@@ -216,6 +211,10 @@ def resolve_section_query(
     """
     from graphify.serve import _is_ambiguity_refusal, _resolve_single_node
 
+    if root is None:
+        graph_path = getattr(G, "_graphify_source_path", None)
+        if graph_path is not None:
+            root = section_root(graph_path)
     overrides = _language_overrides(root)
     nid, err = _resolve_single_node(G, query)
     if nid is not None and (

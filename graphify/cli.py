@@ -1534,7 +1534,10 @@ def _load_cli_graph(gp: Path):
         raw = dict(raw, links=raw["edges"])
     raw = {**raw, "directed": True}
     raw = dict(raw, nodes=consumed(raw["nodes"]), links=consumed(raw["links"]))
-    return json_graph.node_link_graph(raw, edges="links")
+    graph = json_graph.node_link_graph(raw, edges="links")
+    # Keep the on-disk location outside the serialized graph metadata.
+    graph._graphify_source_path = gp.resolve()
+    return graph
 
 
 def _hook_strict_enabled(flag: bool) -> bool:

@@ -84,6 +84,8 @@ def _read_graph(graph_path: str) -> nx.Graph:
     G = json_graph.node_link_graph(
         dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
     )
+    # Loader-owned context, not part of the serialized graph metadata.
+    G._graphify_source_path = resolved
     G.graph["_logical_directed"] = _logical_directed
     # node_link_graph drops top-level keys other than data["graph"], so the
     # build commit export.to_json writes there is stashed by hand (#3354).

@@ -441,6 +441,10 @@ frontmatter rules, so a section includes its subsections and an edit inside it
 never leaves a stale range. Reads are confined to the project root, the body
 goes through `redact_secrets`, and the text never enters graph.json, so graphs
 built before this existed work without a rebuild.
+Section queries use the loaded graph's project for `.graphifyrc` language
+overrides, not the current scan's configuration. For an in-memory graph, pass
+`root` to use a project's settings; without one only built-in Markdown suffixes
+apply. An invalid configuration warns and falls back, as during extraction.
 
 Validation reports list/object enum values as schema errors. Graph assembly
 repairs structured `file_type` values to `concept` and structured `confidence`

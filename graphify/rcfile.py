@@ -240,13 +240,11 @@ def get_language_overrides() -> dict[str, str]:
     return dict(_active())
 
 
-def activate_language_overrides(root: Path) -> dict[str, str]:
-    """Load ``<root>/.graphifyrc`` and make its language overrides active.
+def load_language_overrides(root: Path) -> dict[str, str]:
+    """Read a project's overrides without changing the active scan.
 
-    A malformed file is reported once per root on stderr and treated as
-    having no overrides — a scan must not die on a config typo, but the
-    user must hear about it, or their ``.inc`` silently stays Pascal.
-    Returns the mapping now active.
+    As in extraction, warn once per root on a malformed or unreadable file
+    and continue with builtin language detection.
     """
     try:
         cfg = load_graphifyrc(Path(root))
@@ -255,8 +253,13 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
         if key not in _warned_roots:
             _warned_roots.add(key)
             print(f"[graphify] warning: ignoring {RC_FILENAME}: {exc}", file=sys.stderr)
-        cfg = {}
-    set_language_overrides(cfg.get("languages"))
+        return {}
+    return cfg.get("languages", {})
+
+
+def activate_language_overrides(root: Path) -> dict[str, str]:
+    """Load this scan root's overrides and activate them for the current thread."""
+    set_language_overrides(load_language_overrides(root))
     return get_language_overrides()
 
 
