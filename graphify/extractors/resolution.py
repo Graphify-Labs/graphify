@@ -1320,6 +1320,23 @@ def _disambiguate_colliding_node_ids(
     ambiguous_ids: set[str] = set()
     taken_stub_ids = frozenset(context_stub_ids or ())
 
+    # Labels this batch actually defines. A stub can only be bound to its definition
+    # when the definition is here: on an incremental run the file it lives in is often
+    # outside the batch, so renaming the file node instead would leave the stub with no
+    # rewirable target and downgrade every edge that names it (#6500).
+    # Only definitions this batch extracted count: a persisted (context) node carries
+    # the markers the rewire needs inconsistently, and renaming the file node when the
+    # definition sits outside the batch leaves the stub with nothing to bind to.
+    _context_ids = {
+        node.get("id") for node in (context_nodes or ()) if isinstance(node, dict)
+    }
+    defined_labels = {
+        _make_id(str(node.get("label") or ""))
+        for node in nodes
+        if node.get("source_file") and not _node_is_file_level(node)
+        and node.get("label") and node.get("id") not in _context_ids
+    }
+
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
@@ -1336,6 +1353,13 @@ def _disambiguate_colliding_node_ids(
         file_holders = [node for node in group if _node_is_file_level(node)]
         if len(file_holders) == 1 and all(
             node is file_holders[0] or not node.get("source_file") for node in group
+        ) and all(
+            _make_id(str(node.get("label") or "")) in defined_labels
+            for node in group if not node.get("source_file")
+        ) and not any(
+            edge.get("target") == old_id
+            and edge.get("relation") in ("inherits", "implements", "extends")
+            for edge in edges
         ):
             keeper = file_holders[0]
             keeper_source = str(keeper.get("source_file") or "")
