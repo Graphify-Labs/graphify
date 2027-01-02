@@ -56,3 +56,43 @@ def test_file_node_id_unchanged_without_a_colliding_name(tmp_path, monkeypatch):
     )
     r = extract([tmp_path / "u.py", tmp_path / "mod.py"], root=tmp_path)
     assert _file_node_ids(r, "mod.py") == ["mod"]
+
+
+def test_file_node_keeps_its_edges_when_a_stub_shares_its_id(tmp_path):
+    """A file node keeps its own contains/imports edges, not just its id (#6504).
+
+    Salting the stub used to leave the group out of ``ambiguous_ids``, so the pass
+    treated the shared id as an unambiguous alias and moved every edge that named it
+    onto the stub — the file node kept its canonical id but lost its edges, and the
+    stub's later rewire handed them to the class node.
+    """
+    import json
+    import shutil
+    from pathlib import Path
+
+    from graphify.watch import _rebuild_code
+
+    package = Path(__file__).resolve().parent.parent / "graphify"
+    for name in ("_minhash.py", "dedup.py", "cache.py"):
+        shutil.copy(package / name, tmp_path / name)
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
+
+    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    links = graph.get("links", graph.get("edges", []))
+    file_ids = {
+        n["id"] for n in graph["nodes"]
+        if n.get("label") == "_minhash.py"
+    }
+    assert file_ids == {"minhash"}
+
+    contains_from_file = [
+        e for e in links
+        if e.get("relation") == "contains" and e.get("source") in file_ids
+    ]
+    assert contains_from_file, "the file node lost its contains edges"
+
+    # And the class node must not contain itself.
+    assert not [
+        e for e in links
+        if e.get("relation") == "contains" and e.get("source") == e.get("target")
+    ]
