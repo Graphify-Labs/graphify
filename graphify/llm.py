@@ -62,8 +62,18 @@ def _get_tokenizer():
         return None
 
 
-# Cached at import time. None if tiktoken is unavailable; consumers must handle.
-_TOKENIZER = _get_tokenizer()
+# Resolved lazily on first token estimate: importing this module must not
+# trigger tiktoken's network download on a cold cache. None if unavailable.
+_TOKENIZER_UNSET = object()
+_TOKENIZER = _TOKENIZER_UNSET
+
+
+def _cached_tokenizer():
+    """Return the cached tokenizer, loading it on first use."""
+    global _TOKENIZER
+    if _TOKENIZER is _TOKENIZER_UNSET:
+        _TOKENIZER = _get_tokenizer()
+    return _TOKENIZER
 
 # Anything past Latin Extended (CJK, Devanagari, Cyrillic, Arabic, ...).
 _NON_LATIN_RE = re.compile(r"[^\u0000-ɏ]")
@@ -2424,16 +2434,17 @@ def _estimate_file_tokens(unit: "Path | FileSlice") -> int:
     `_FILE_CHAR_CAP` to match `_read_files`'s truncation, plus a constant for
     the wrapper. Returns 0 for unreadable paths so they don't blow up packing.
     """
+    tokenizer = _cached_tokenizer()
     if isinstance(unit, FileSlice):
         # A slice's size is its char range (already ≤ _FILE_CHAR_CAP). Use the
         # tokenizer on its text when available, else the chars/4 heuristic.
-        if _TOKENIZER is None:
+        if tokenizer is None:
             return (min(unit.end - unit.start, _FILE_CHAR_CAP) + _PER_FILE_OVERHEAD_CHARS) // _CHARS_PER_TOKEN
         try:
             content = read_slice_text(unit)[:_FILE_CHAR_CAP]
         except OSError:
             return 0
-        return len(_TOKENIZER.encode(content, disallowed_special=())) + (_PER_FILE_OVERHEAD_CHARS // _CHARS_PER_TOKEN)
+        return len(tokenizer.encode(content, disallowed_special=())) + (_PER_FILE_OVERHEAD_CHARS // _CHARS_PER_TOKEN)
 
     path = unit
     # Raster images are not read as text; a vision model bills them at a roughly
@@ -2455,7 +2466,7 @@ def _estimate_file_tokens(unit: "Path | FileSlice") -> int:
             content = _pdf_text_for_estimate(path)[:_FILE_CHAR_CAP]
         except Exception:
             return 0
-    elif _TOKENIZER is None:
+    elif tokenizer is None:
         try:
             size = path.stat().st_size
         except OSError:
@@ -2468,9 +2479,9 @@ def _estimate_file_tokens(unit: "Path | FileSlice") -> int:
         except OSError:
             return 0
 
-    if _TOKENIZER is None:
+    if tokenizer is None:
         return (len(content) + _PER_FILE_OVERHEAD_CHARS) // _CHARS_PER_TOKEN
-    return len(_TOKENIZER.encode(content, disallowed_special=())) + (_PER_FILE_OVERHEAD_CHARS // _CHARS_PER_TOKEN)
+    return len(tokenizer.encode(content, disallowed_special=())) + (_PER_FILE_OVERHEAD_CHARS // _CHARS_PER_TOKEN)
 
 
 def _pack_chunks_by_tokens(
