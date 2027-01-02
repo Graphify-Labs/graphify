@@ -2022,3 +2022,31 @@ def test_incremental_stray_attribution_preserves_undispatched_file(
     assert "phantom_ts" not in ids, (
         f"stray attributed to a nonexistent path became a phantom node: {ids}"
     )
+
+
+@pytest.mark.parametrize(
+    ("flag_args", "expected_err"),
+    [
+        (["--backend"], "--backend requires a backend"),
+        (["--backend="], "--backend requires a backend"),
+        (["--out"], "--out requires a path"),
+        (["--output="], "--output requires a path"),
+        (["--max-workers"], "--max-workers requires an integer"),
+        (["--resolution"], "--resolution requires a number"),
+        (["--exclude-hubs"], "--exclude-hubs requires a number"),
+        (["--exclude-hubs", "abc"], "--exclude-hubs must be a number"),
+        (["--exclude-hubs=abc"], "--exclude-hubs must be a number"),
+        (["--exclude"], "--exclude requires a pattern"),
+    ],
+)
+def test_extract_rejects_missing_or_invalid_flag_values(
+    monkeypatch, tmp_path, capsys, flag_args, expected_err
+):
+    corpus = _make_corpus(tmp_path)
+    monkeypatch.setattr("sys.argv", ["graphify", "extract", str(corpus), *flag_args])
+    with pytest.raises(SystemExit) as exc:
+        mainmod.main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert expected_err in err
+    assert "Traceback" not in err
