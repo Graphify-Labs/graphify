@@ -141,7 +141,7 @@ For any code files detected, run AST extraction in parallel with Part B subagent
 ```bash
 $(cat graphify-out/.graphify_python) -c "
 import sys, json
-from graphify.extract import collect_files, extract
+from graphify.extract import collect_files, extract, _get_extractor
 from pathlib import Path
 import json
 
@@ -150,6 +150,19 @@ detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encodin
 INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
 for f in detect.get('files', {}).get('code', []):
     code_files.extend(collect_files(Path(f)) if Path(f).is_dir() else [Path(f)])
+
+# Documents and papers that have their own AST extractor (.md/.mdx/.qmd headings)
+# get a structural pass here too, matching the post commit hook rebuild
+# (graphify/watch.py _rebuild_code) exactly, so a full /graphify . and a hook
+# rebuild agree on the same AST layer instead of fighting the #479 shrink
+# guard over thousands of missing markdown heading nodes (#2089). The
+# semantic pass in Part B still covers the same files separately -- both
+# tiers coexisting for one source file is the documented, already shipped
+# behaviour the hook path relies on.
+for f in [*detect.get('files', {}).get('document', []), *detect.get('files', {}).get('paper', [])]:
+    p = Path(f)
+    if _get_extractor(p) is not None:
+        code_files.append(p)
 
 if code_files:
     # root= anchors node ids and source_file on the scan root; cache_root only says

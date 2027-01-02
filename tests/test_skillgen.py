@@ -1643,3 +1643,35 @@ def test_extraction_specs_require_a_coverage_entry_for_every_file():
     assert seen_variants == {"verbose", "compact", "compact-disk"}, (
         "this test must cover every spec variant, not just one"
     )
+
+
+def test_structural_pass_covers_markdown_files_like_the_hook_rebuild_does(tmp_path, monkeypatch):
+    """#2089: Part A's structural pass must widen to document/paper files that carry
+    their own AST extractor (.md/.mdx/.qmd), the same way graphify/watch.py's
+    _rebuild_code already does for the post commit hook. Before this, a full
+    /graphify . run produced a graph thousands of nodes smaller than a hook
+    rebuild of the same tree, which tripped the #479 shrink guard on every run
+    and made force=True silently drop the entire markdown heading layer.
+    """
+    monkeypatch.chdir(tmp_path)
+    core, _ = _platform_artifacts("claude")
+    body = _substituted(_step_body(core, "code_files.extend(collect_files(Path(f))"), tmp_path)
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Title\n\n## Section A\ncontent\n\n## Section B\nmore content\n", encoding="utf-8"
+    )
+    out = tmp_path / "graphify-out"
+    (out / ".graphify_detect.json").write_text(
+        __import__("json").dumps(
+            {"files": {"code": ["src/a.py"], "document": ["README.md"], "paper": []}}
+        ),
+        encoding="utf-8",
+    )
+
+    exec(compile(body, "part-a", "exec"), {"__name__": "__main__"})
+    ast = __import__("json").loads((out / ".graphify_ast.json").read_text(encoding="utf-8"))
+    md_nodes = [n for n in ast["nodes"] if n.get("source_file", "").endswith("README.md")]
+    assert md_nodes, "Part A dropped the markdown file entirely (#2089)"
+    assert any(n.get("file_type") == "document" for n in md_nodes), md_nodes
