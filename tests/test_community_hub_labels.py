@@ -49,6 +49,22 @@ def test_absent_members_fall_back_to_placeholder():
     assert label_communities_by_hub(g, {5: ["ghost1", "ghost2"]})[5] == "Community 5"
 
 
+def test_prefers_non_noise_hub_even_when_noise_member_has_higher_degree():
+    # 'json' (a builtin/stdlib noise label, #6507) has the highest degree, but a
+    # real entity is present in the same community, so it should win instead.
+    g = _g(
+        {"json_mod": "json", "helper": "helper()", "other": "other()", "third": "third()"},
+        [("helper", "json_mod"), ("other", "json_mod"), ("third", "json_mod"), ("helper", "other")],
+    )
+    assert label_communities_by_hub(g, {0: ["json_mod", "helper", "other", "third"]})[0] == "helper"
+
+
+def test_falls_back_to_noise_hub_when_no_other_member_present():
+    # Every present member is a noise label — still returns a real name, not the placeholder.
+    g = _g({"json_mod": "json"}, [])
+    assert label_communities_by_hub(g, {0: ["json_mod"]})[0] == "json"
+
+
 def test_node_without_label_attr_uses_id():
     g = nx.Graph()
     g.add_nodes_from(["hub", "x", "y"])

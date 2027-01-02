@@ -21,7 +21,7 @@ _BUILTIN_NOISE_LABELS = frozenset({
     "Path", "Any", "Optional", "List", "Dict", "Set", "Tuple", "Union",
     "Callable", "Type", "ClassVar", "Final", "Literal", "Protocol",
     "Counter", "defaultdict", "OrderedDict", "datetime", "Enum",
-    "os", "sys", "re", "json", "io", "abc", "typing",
+    "os", "sys", "re", "json", "io", "abc", "typing", "argparse", "subprocess",
     # Swift / Foundation / SwiftUI framework symbols and module imports that
     # otherwise dominate god-node rankings on Swift codebases (#2147)
     "Foundation", "SwiftUI", "UIKit", "AppKit", "Combine",
@@ -376,6 +376,11 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
         if _is_concept_node(G, u) or _is_concept_node(G, v):
             continue
         if _is_file_node(G, u) or _is_file_node(G, v):
+            continue
+        if (
+            G.nodes[u].get("label", "") in _BUILTIN_NOISE_LABELS
+            or G.nodes[v].get("label", "") in _BUILTIN_NOISE_LABELS
+        ):
             continue
 
         u_source = G.nodes[u].get("source_file", "")
