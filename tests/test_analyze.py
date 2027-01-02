@@ -690,6 +690,25 @@ def test_suggest_questions_single_category_uses_available_slots():
     assert all(q["type"] == "ambiguous_edge" for q in questions)
 
 
+def test_suggest_questions_bounds_ambiguous_hint_formatting():
+    formatted = []
+
+    class Relation(str):
+        def __format__(self, spec):
+            formatted.append(self)
+            return super().__format__(spec)
+
+    graph = nx.complete_graph(5)
+    for i, (u, v) in enumerate(graph.edges):
+        graph.edges[u, v].update(confidence="AMBIGUOUS", relation=Relation(str(i)))
+
+    questions = suggest_questions(graph, {}, {}, top_n=2)
+
+    assert formatted == ["0", "1"]
+    assert len(questions) == 2
+    assert all(q["low_confidence"] for q in questions)
+
+
 def test_suggest_questions_empty_graph_keeps_no_signal():
     questions = suggest_questions(nx.Graph(), {}, {})
     assert len(questions) == 1
