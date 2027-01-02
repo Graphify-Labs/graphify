@@ -26,6 +26,7 @@ FILES = {
 
 
 def _callers(tmp_path):
+    from graphify.paths import GRAPHIFY_OUT_NAME
     from graphify.watch import _rebuild_code
 
     for name, content in FILES.items():
@@ -34,7 +35,7 @@ def _callers(tmp_path):
         path.write_text(content, encoding="utf-8")
     assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
 
-    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    graph = json.loads((tmp_path / GRAPHIFY_OUT_NAME / "graph.json").read_text(encoding="utf-8"))
     links = graph.get("links", graph.get("edges", []))
     return {
         edge["source"]
