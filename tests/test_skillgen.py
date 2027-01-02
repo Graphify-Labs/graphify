@@ -643,6 +643,37 @@ def test_monolith_roundtrip_passes_for_aider_and_devin():
         assert problems == [], f"[{key}]\n" + "\n".join(problems)
 
 
+def test_graphify_python_quote_fix_is_direction_scoped():
+    """A regression reintroducing the bare #2856 form must not be sanctioned.
+
+    ``_GRAPHIFY_PYTHON_QUOTE_FIX_OLD_LINES``/``_NEW_LINES`` used to be one
+    undirected set, so the round trip guard sanctioned both the fix (quoted
+    line added, bare line removed) and its reverse (bare line added, quoted
+    line removed) equally. Each direction must now only sanction its own
+    side: an added line is allowed only as the new quoted form, a removed
+    line only as the old bare form.
+
+    The ``-m graphify save-result ...`` variant is used here rather than the
+    plain ``-c "`` one because the latter's quoted text is coincidentally also
+    part of the unrelated #4447 fast path block predicate, which (correctly,
+    for its own unrelated fix) sanctions that exact text in both directions;
+    that is a pre-existing, narrowly scoped overlap on one call site, not
+    something this fix needs to or should change.
+    """
+    bare = (
+        '$(cat graphify-out/.graphify_python) -m graphify save-result '
+        '--question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2'
+    )
+    quoted = (
+        '"$(cat graphify-out/.graphify_python)" -m graphify save-result '
+        '--question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2'
+    )
+    assert gen._is_sanctioned_monolith_diff(quoted, added=True)
+    assert not gen._is_sanctioned_monolith_diff(bare, added=True)
+    assert gen._is_sanctioned_monolith_diff(bare, added=False)
+    assert not gen._is_sanctioned_monolith_diff(quoted, added=False)
+
+
 def test_monoliths_change_only_sanctioned_lines():
     """Every line that differs from pristine v8 is a sanctioned change-class.
 

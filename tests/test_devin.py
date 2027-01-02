@@ -240,16 +240,44 @@ def test_devin_skill_file_uses_python_c_syntax():
     """Devin skill must use inline python -c syntax (cross-platform, no bash heredocs).
 
     All mature graphify skills use the interpreter-detection pattern
-    ``$(cat graphify-out/.graphify_python) -c "..."`` rather than bare
-    ``python -c "..."`` so they work in pipx / venv environments.
+    ``"$(cat graphify-out/.graphify_python)" -c "..."`` rather than bare
+    ``python -c "..."`` so they work in pipx / venv environments. The
+    invocation is quoted so a space in the saved interpreter path (#2856)
+    does not word-split into two arguments.
     """
     import graphify
     skill = (Path(graphify.__file__).parent / "skill-devin.md").read_text()
-    assert '.graphify_python) -c "' in skill, (
+    assert '.graphify_python)" -c "' in skill, (
         "skill-devin.md must use the interpreter-detection pattern "
-        "'$(cat graphify-out/.graphify_python) -c \"...\"'"
+        "'\"$(cat graphify-out/.graphify_python)\" -c \"...\"'"
     )
     assert "#!/bin/bash" not in skill
+
+
+def test_devin_skill_file_has_no_bare_interpreter_invocation():
+    """No unquoted $(cat graphify-out/.graphify_python) may remain anywhere (#2856).
+
+    The positive assertion above only checks that the quoted pattern appears
+    once; it does not reject a bare, unquoted invocation left behind elsewhere
+    (or reintroduced later), so a partial or regressed fix would still pass
+    it. Every sanctioned occurrence, quoted invocation or quoted prose
+    example alike, has a literal double quote immediately before the command
+    substitution opens; a bare one does not.
+    """
+    import graphify
+    skill = (Path(graphify.__file__).parent / "skill-devin.md").read_text()
+    needle = "$(cat graphify-out/.graphify_python)"
+    start = 0
+    while True:
+        index = skill.find(needle, start)
+        if index == -1:
+            break
+        assert index > 0 and skill[index - 1] == '"', (
+            "skill-devin.md has a bare, unquoted "
+            f"'{needle}' invocation at offset {index}; it must be quoted as "
+            f'\'"{needle}"\''
+        )
+        start = index + len(needle)
 
 
 def test_devin_skill_file_frontmatter_has_triggers():
