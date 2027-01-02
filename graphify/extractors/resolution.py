@@ -1327,14 +1327,16 @@ def _disambiguate_colliding_node_ids(
     # Only definitions this batch extracted count: a persisted (context) node carries
     # the markers the rewire needs inconsistently, and renaming the file node when the
     # definition sits outside the batch leaves the stub with nothing to bind to.
-    _context_ids = {
-        node.get("id") for node in (context_nodes or ()) if isinstance(node, dict)
-    }
+    # `nodes` IS this batch, so every definition in it counts. Excluding the ones
+    # whose id also appears in the persisted context would drop exactly the case
+    # this pass has to bind: on an incremental run a re-extracted definition
+    # normally keeps its id from the previous graph, so its id is in the context
+    # too, and the file node would be renamed again (#6500 review).
     defined_labels = {
         _make_id(str(node.get("label") or ""))
         for node in nodes
         if node.get("source_file") and not _node_is_file_level(node)
-        and node.get("label") and node.get("id") not in _context_ids
+        and node.get("label")
     }
 
     for old_id, group in by_id.items():
