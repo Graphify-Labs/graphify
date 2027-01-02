@@ -1994,6 +1994,19 @@ class _StoredSourcePaths:
             for site in stamp.get("also_seen", []):
                 if isinstance(site, dict):
                     self.rebase_preserved(site)
+        rev_source_file = item.get("reverse_source_file")
+        if isinstance(rev_source_file, str):
+            try:
+                rebased_rev = self._rebased_cache[rev_source_file]
+            except KeyError:
+                rebased_rev = self._rebased_cache[rev_source_file] = self._rebased_uncached(rev_source_file)
+            if rebased_rev is not None:
+                item["reverse_source_file"] = rebased_rev
+        rev_rels = item.get("reverse_relations")
+        if isinstance(rev_rels, dict):
+            for rev_entry in rev_rels.values():
+                if isinstance(rev_entry, dict):
+                    self.rebase_preserved(rev_entry)
 
     def _rebased_uncached(self, source_file: str | None) -> str | None:
         """The source_file a preserved item is stored with, or None to leave it as is."""
@@ -2724,16 +2737,33 @@ def _reconcile_existing_graph(
         def _reverse_leg_evicted(edge: dict) -> bool:
             return _edge_evicted({**edge, "source_file": node_files.get(edge.get("target"))})
 
+        _reverse_leg_keys = (
+            "reverse_import",
+            "reverse_relation",
+            "reverse_relations",
+            "reverse_source_file",
+            "reverse_source_location",
+            "reverse_also_seen",
+        )
+        _evict_reverse_keys = (*_reverse_leg_keys, "reverse_call")
         preserved_edges = [
-            {k: v for k, v in edge.items() if k not in ("reverse_import", "reverse_call")}
-            if (edge.get("reverse_import") or edge.get("reverse_call"))
-            and _reverse_leg_evicted(edge) else edge
+            {k: v for k, v in edge.items() if k not in _evict_reverse_keys}
+            if (
+                edge.get("reverse_import")
+                or edge.get("reverse_relation")
+                or edge.get("reverse_relations")
+                or edge.get("reverse_call")
+            )
+            and _reverse_leg_evicted(edge)
+            else edge
             for edge in preserved_edges
         ]
         carried_reverse = {
-            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_import")
+            (edge.get("source"), edge.get("target"), edge.get("relation")): {
+                k: edge[k] for k in _reverse_leg_keys if k in edge
+            }
             for edge in existing_edges
-            if edge.get("reverse_import")
+            if (edge.get("reverse_import") or edge.get("reverse_relation") or edge.get("reverse_relations"))
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
         }
@@ -2751,8 +2781,26 @@ def _reconcile_existing_graph(
         }
         for edge in result["edges"]:
             key = (edge.get("source"), edge.get("target"), edge.get("relation"))
-            if (*key, "reverse_import") in carried_reverse:
-                edge["reverse_import"] = True
+            carried = carried_reverse.get(key)
+            if carried:
+                carried_copy = dict(carried)
+                rev_sf = carried_copy.get("reverse_source_file")
+                if isinstance(rev_sf, str):
+                    tmp = {"source_file": rev_sf}
+                    source_paths.rebase_preserved(tmp)
+                    carried_copy["reverse_source_file"] = tmp["source_file"]
+                rev_rels = carried_copy.get("reverse_relations")
+                if isinstance(rev_rels, dict):
+                    rebased_rels = {}
+                    for rel_name, rev_entry in rev_rels.items():
+                        if isinstance(rev_entry, dict):
+                            entry_copy = dict(rev_entry)
+                            source_paths.rebase_preserved(entry_copy)
+                            rebased_rels[rel_name] = entry_copy
+                        else:
+                            rebased_rels[rel_name] = rev_entry
+                    carried_copy["reverse_relations"] = rebased_rels
+                edge.update(carried_copy)
             if key in carried_reverse_call:
                 stamp = carried_reverse_call[key]
                 # The stamp lands on a fresh edge, which the rebase pass

@@ -2456,10 +2456,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         # `_EXTERNAL_STUB_RELATIONS` is the import family (imports, imports_from, re_exports).
         if _edge_rel in _EXTERNAL_STUB_RELATIONS and G.has_edge(src, tgt):
             _prior = G[src][tgt]  # G is a plain Graph/DiGraph here, one dict per pair
+            _prior_rel = _prior.get("relation")
             _reverse_dup = (
                 not G.is_directed()
-                and _prior.get("relation") == attrs.get("relation")
                 and _prior.get("_src") == tgt and _prior.get("_tgt") == src
+                and (
+                    _prior_rel == _edge_rel
+                    or {_prior_rel, _edge_rel} <= {"imports_from", "re_exports"}
+                )
             )
             if _prior.get("relation") in _EXTERNAL_STUB_RELATIONS and not _reverse_dup:
                 _execution_wins(_prior, attrs)
@@ -2475,16 +2479,69 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             existing_rel = existing.get("relation")
             incoming_rel = attrs.get("relation")
             reverse = existing.get("_src") == tgt and existing.get("_tgt") == src
-            if reverse and existing_rel == incoming_rel:
-                # For an import the dropped leg is the other half of a two-file
-                # cycle. Stamp the kept edge so find_import_cycles still sees it
-                # (#4839); a type-only or deferred import closes no cycle.
-                if (
-                    incoming_rel in ("imports_from", "re_exports")
-                    and not attrs.get("type_only")
-                    and not attrs.get("deferred")
-                ):
-                    existing["reverse_import"] = True
+            if reverse and (
+                existing_rel == incoming_rel
+                or {existing_rel, incoming_rel} <= {"imports_from", "re_exports"}
+            ):
+                # For an import/re-export the dropped leg is the other half of a
+                # two-file cycle or barrel collision (#4839/#5730). Stamp
+                # `reverse_import` only when the dropped leg is runtime (never
+                # type-only or deferred), and preserve its relation/location so
+                # `affected` still traverses the opposite direction.
+                if incoming_rel in ("imports_from", "re_exports"):
+                    incoming_runtime = not attrs.get("type_only") and not attrs.get("deferred")
+                    if incoming_runtime:
+                        existing["reverse_import"] = True
+                    rev_rels = existing.get("reverse_relations")
+                    if not isinstance(rev_rels, dict):
+                        rev_rels = {}
+                        existing["reverse_relations"] = rev_rels
+                    rev_lines = edge_lines(attrs)
+                    prev = rev_rels.get(incoming_rel)
+                    if not isinstance(prev, dict):
+                        entry: dict = {}
+                        if attrs.get("source_file"):
+                            entry["source_file"] = attrs["source_file"]
+                        if attrs.get("source_location"):
+                            entry["source_location"] = attrs["source_location"]
+                        if rev_lines:
+                            entry["also_seen"] = rev_lines
+                        if not incoming_runtime:
+                            entry["non_runtime"] = True
+                        rev_rels[incoming_rel] = entry
+                    else:
+                        prev_runtime = not prev.get("non_runtime")
+                        prev_file = prev.get("source_file")
+                        new_file = attrs.get("source_file")
+                        promote = incoming_runtime and not prev_runtime
+                        if promote:
+                            prev.pop("non_runtime", None)
+                            if new_file:
+                                prev["source_file"] = new_file
+                            else:
+                                prev.pop("source_file", None)
+                            if attrs.get("source_location"):
+                                prev["source_location"] = attrs["source_location"]
+                            else:
+                                prev.pop("source_location", None)
+                        elif not prev_file and new_file:
+                            prev["source_file"] = new_file
+                            if attrs.get("source_location"):
+                                prev["source_location"] = attrs["source_location"]
+                        if rev_lines:
+                            target_file = prev.get("source_file")
+                            if (
+                                prev_file
+                                and target_file
+                                and prev_file == target_file
+                                and (not new_file or new_file == target_file)
+                            ):
+                                prev["also_seen"] = sorted(
+                                    {n for n in prev.get("also_seen", []) if isinstance(n, int)}
+                                    | set(rev_lines)
+                                )
+                            elif promote or not prev.get("also_seen"):
+                                prev["also_seen"] = rev_lines
                 elif incoming_rel in ("calls", "indirect_call"):
                     # A dropped mutual-call leg is the other direction of a
                     # real call pair (visitor/descender, recursive descent).
