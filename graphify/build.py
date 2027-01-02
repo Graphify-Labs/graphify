@@ -3014,6 +3014,54 @@ def _tier_replacement_sources(
     return new_ast_sources, new_sem_sources
 
 
+def sweep_stranded_stubs(
+    nodes: list[dict],
+    edges: list[dict],
+    hyperedges: "list[dict] | None" = None,
+) -> list[str]:
+    """Drop machine-minted, sourceless AST stubs left with no edges (#5726).
+
+    The clustered path collects these in ``build_merge``'s orphan sweep. The raw
+    ``extract --no-cluster`` path runs no such sweep, so a stub that a
+    re-extraction stranded stayed in graph.json forever: the file that referred
+    to it now names the resolved definition, and the dedupe step removes the
+    superseded edge, leaving the stub at degree 0.
+
+    Only sourceless ``file_type == "code"`` nodes that carry the AST tier marker
+    go, and never a hyperedge member (its membership is out of band, not an
+    edge). Mutates *nodes* and returns the ids it dropped.
+    """
+    live = {
+        nid
+        for edge in edges if isinstance(edge, dict)
+        for nid in (edge.get("source"), edge.get("target"))
+        if isinstance(nid, str)
+    }
+    members = {
+        m
+        for he in (hyperedges or []) if isinstance(he, dict)
+        for m in (he.get("nodes") or []) if isinstance(m, str)
+    }
+    dropped: list[str] = []
+    kept: list[dict] = []
+    for node in nodes:
+        if (
+            isinstance(node, dict)
+            and not node.get("source_file")
+            and node.get("file_type") == "code"
+            # Machine-minted AST placeholders only: a curated or semantic node
+            # never carries the AST tier marker, so it is never collected here.
+            and _is_ast_tier(node)
+            and node.get("id") not in live
+            and node.get("id") not in members
+        ):
+            dropped.append(node.get("id"))
+            continue
+        kept.append(node)
+    nodes[:] = kept
+    return dropped
+
+
 def merge_raw_extraction(
     new: dict,
     graph_path: str | Path,
