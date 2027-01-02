@@ -174,6 +174,38 @@ def test_plain_module_reexport_respects_eager_invocation(tmp_path: Path, source:
     assert _calls(result) == expected
 
 
+@pytest.mark.parametrize(("statement", "resolves"), [
+    ("if True:\n    start()\n", False),
+    ("if False:\n    pass\nelse:\n    start()\n", False),
+    ("if True:\n    pass\nelse:\n    start()\n", True),
+    ("if False:\n    start()\n", True),
+    ("if False:\n    pass\nelif flag:\n    pass\nelse:\n    start()\n", True),
+    ("class App:\n    value = start()\n", False),
+    ("class App:\n    start = lambda: 1\n    value = start()\n", True),
+    ("class App:\n    global target\n    target = lambda: 1\n    value = start()\n", True),
+    ("class App:\n    def later(self): return start()\n", True),
+    ("class Meta(type):\n    @classmethod\n"
+     "    def __prepare__(cls, name, bases): return {'start': lambda: 1}\n"
+     "class App(metaclass=Meta):\n    value = start()\n", True),
+    ("run = start\nrun()\n", False),
+    ("run = start\nstart = lambda: 1\nrun()\n", False),
+    ("run = start\nrun = lambda: 1\nrun()\n", True),
+], ids=[
+    "literal-true", "literal-else", "skip-else", "skip-false", "else-after-elif",
+    "plain-class", "class-shadow", "class-global", "method-body", "custom-metaclass",
+    "single-alias", "captured-before-rebinding", "alias-rebound",
+])
+def test_plain_module_reexport_eager_literal_branch_class_and_alias(
+    tmp_path: Path, statement: str, resolves: bool,
+) -> None:
+    app = _write(tmp_path, "app.py", "def start(): return target()\n" + statement + "from bridge import target\n")
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    expected = {("start()", "target()", "core.py", "EXTRACTED")} if resolves else set()
+    assert {call for call in _calls(result) if call[2] == "core.py"} == expected
+
+
 def test_plain_module_reexport_eager_call_invalidates_incremental_binding(tmp_path: Path) -> None:
     app = _write(tmp_path, "app.py", "def start(): return target()\nfrom bridge import target\n")
     bridge = _write(tmp_path, "bridge.py", "from core import target\n")

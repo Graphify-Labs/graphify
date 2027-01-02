@@ -4142,6 +4142,20 @@ def _python_eager_calls(nodes, source: bytes):
             left = node.child_by_field_name("left")
             if left is not None:
                 pending.append(left)  # The right operand can be short-circuited.
+        elif node.type == "if_statement":
+            condition = node.child_by_field_name("condition")
+            while (condition is not None and condition.type == "parenthesized_expression"
+                   and condition.named_child_count == 1):
+                condition = condition.named_children[0]
+            branch = None
+            if condition is not None and condition.type == "true":
+                branch = node.child_by_field_name("consequence")
+            elif condition is not None and condition.type == "false":
+                alternatives = node.children_by_field_name("alternative")
+                if len(alternatives) == 1 and alternatives[0].type == "else_clause":
+                    branch = alternatives[0].child_by_field_name("body")
+            if branch is not None:
+                pending.extend(branch.named_children)
         elif node.type in ("assignment", "keyword_argument", "default_parameter", "typed_default_parameter"):
             value = node.child_by_field_name("right" if node.type == "assignment" else "value")
             if value is not None:
@@ -4150,6 +4164,18 @@ def _python_eager_calls(nodes, source: bytes):
             parameters = node.child_by_field_name("parameters")
             if parameters is not None:
                 pending.extend(parameters.named_children)
+        elif (node.type == "class_definition" and node.parent is not None and node.parent.type == "module"
+              and node.child_by_field_name("superclasses") is None
+              and node.child_by_field_name("type_parameters") is None):
+            body = node.child_by_field_name("body")
+            if body is not None and not any(
+                child.type in ("global_statement", "nonlocal_statement") for child in _walk_python_tree(body)
+            ):
+                bindings = _python_module_bindings(body, source)
+                statements = (child for child in body.named_children if child.type == "expression_statement")
+                for name, call in _python_eager_calls(statements, source):
+                    if name not in bindings and not name.startswith("__"):
+                        yield name, call
         elif node.type == "call":
             if (name := _python_call_identifier(node, source)) is not None:
                 yield name, node
@@ -4172,6 +4198,11 @@ class _PythonImportScopes:
     pre_import_sites: frozenset[int] = frozenset()
 
 
+def _python_single_binding_before(name: str, offset: int, bindings: dict[str, list]):
+    prior = [binding for binding in bindings.get(name, ()) if binding.start_byte < offset]
+    return prior[0] if len(prior) == 1 else None
+
+
 def _python_calls_before_module_imports(
     root_node, source: bytes, module_bindings: dict[str, list],
     imported_names: dict[str, _PythonImportBinding],
@@ -4188,11 +4219,20 @@ def _python_calls_before_module_imports(
     for name, invocation in _python_eager_calls(pre_import_statements, source):
         if invocation.start_byte >= last_import:
             continue
-        definitions = [b for b in module_bindings.get(name, ()) if b.start_byte < invocation.start_byte]
-        if len(definitions) != 1:
-            continue
-        definition = definitions[0]
-        if (definition.type != "function_definition" or definition.parent != root_node
+        definition = _python_single_binding_before(name, invocation.start_byte, module_bindings)
+        if definition is not None and definition.type == "assignment":
+            statement = definition.parent
+            left = definition.child_by_field_name("left")
+            value = definition.child_by_field_name("right")
+            if (statement is not None and statement.type == "expression_statement" and statement.parent == root_node
+                    and left is not None and left.type == "identifier"
+                    and value is not None and value.type == "identifier"
+                    and definition.child_by_field_name("type") is None):
+                # An alias captures the binding at assignment, before later rebinding.
+                definition = _python_single_binding_before(
+                    _read_text(value, source), definition.start_byte, module_bindings,
+                )
+        if (definition is None or definition.type != "function_definition" or definition.parent != root_node
                 or any(child.type == "async" for child in definition.children)):
             continue  # A decorated function's callable or an async body's timing is unknown here.
         body = definition.child_by_field_name("body")

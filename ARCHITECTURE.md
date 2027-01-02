@@ -389,8 +389,11 @@ module. Calls evaluated during module loading, including class bodies, defaults
 and decorators evaluated then, still require an earlier import. A direct,
 unconditional invocation of an undecorated synchronous function during module
 loading also requires an earlier binding for the bare calls it reaches through
-straight-line statements. This check does not follow wrappers or aliases,
-predict branches or exception handling, or run coroutine and generator bodies.
+straight-line statements. This check also follows literal Boolean branches,
+direct expressions in plain top-level classes with no class-local binding for
+the callee, and one top-level alias at its assignment. It does not follow
+wrappers or methods, evaluate comprehensions or nonliteral branches, model
+exception handling, or run coroutine and generator bodies.
 Conditional, wildcard and function-local forwarding imports supply no binding
 for this pass.
 Unavailable or cyclic origins remain unresolved. Package
