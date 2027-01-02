@@ -882,7 +882,10 @@ def extract_bash_source(
                 if cmd in _BASH_SOURCE_COMMANDS and cmd not in defined_functions:
                     if in_expansion:
                         # `x=$(source lib.sh)` runs in a subshell we do not model;
-                        # keep the pre-#5705 suppression for it.
+                        # keep the suppression for the source itself, but a
+                        # substitution in its arguments still runs a script.
+                        for child in node.children:
+                            walk(child, parent_nid)
                         return
                     # find the path argument (first word after command name)
                     if args:
@@ -969,13 +972,13 @@ def extract_bash_source(
                                      line_of(node.start_point[0]),
                                      confidence="INFERRED", context="script_invocation",
                                      target_file=str(target_path))
-            # A command nested in an argument's expansion (`echo "$(./b.sh)"`)
-            # sits under this command node, so it is never reached by the
-            # generic descent below (#5705).
+            # A command nested in an argument's expansion (`echo "$(./b.sh)"`),
+            # under a prefix assignment (`X=$(./b.sh) true`) or inside `${...}`
+            # sits below this command node, so it is never reached by the
+            # generic descent below (#5705). The command's own handling is done;
+            # a `$(fn)` used as its name stays suppressed by the expansion guard.
             for child in node.children:
-                if child.type in ("string", "concatenation", "command_substitution",
-                                  "process_substitution", "translated_string"):
-                    walk(child, parent_nid)
+                walk(child, parent_nid)
             return
 
         if t == "declaration_command":
