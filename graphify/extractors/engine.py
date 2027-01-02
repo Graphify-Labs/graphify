@@ -3928,7 +3928,7 @@ def _swift_constructor_type(call_node, source: bytes) -> str | None:
 
 
 def _swift_constructed_type(first, source: bytes) -> str | None:
-    """The type a call's callee names (``Foo`` or ``Outer.Inner``), or None."""
+    """The type a call's callee names (``Foo``, ``Outer.Inner`` or ``Box<Int>``), or None."""
     if first is not None and first.type == "simple_identifier":
         text = _read_text(first, source)
         if text and text[:1].isupper():
@@ -3937,6 +3937,10 @@ def _swift_constructed_type(first, source: bytes) -> str | None:
         name = _swift_receiver_name(first, source)
         if name and "." in name:
             return name
+    if first is not None and first.type == "user_type":
+        parts = [_read_text(c, source) for c in first.children if c.type == "type_identifier"]
+        if parts and parts[-1][:1].isupper():
+            return ".".join(parts)
     return None
 
 def _swift_receiver_name(recv_node, source: bytes) -> str | None:
@@ -16363,11 +16367,13 @@ def _extract_generic(
                         # resolve it through the file's type table.
                         recv_node = _swift_operand_tail(first.children[0]) if first.children else None
                         swift_receiver = _swift_receiver_name(recv_node, source)
-                        if recv_node is not None and recv_node.type == "call_expression":
-                            # `Service().fetch()`: the receiver is a new instance of
-                            # the type it constructs, no local needed to type it.
+                        if recv_node is not None and recv_node.type in ("call_expression", "constructor_expression"):
+                            # `Service().fetch()` / `Box<Int>().open()`: the receiver is a new
+                            # instance of the type it constructs, no local needed to type it.
                             swift_receiver = _swift_constructed_type(
-                                _swift_operand_tail(recv_node.children[0]), source)
+                                _swift_operand_tail(recv_node.children[0]) if recv_node.children else None,
+                                source,
+                            )
                             swift_new_receiver = swift_receiver is not None
                         if recv_node is not None and recv_node.type == "self_expression":
                             self_receiver = "self"

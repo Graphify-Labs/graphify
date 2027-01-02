@@ -18,6 +18,9 @@ struct Outer {
     struct Inner {
         func run() {}
     }
+    struct Generic<T> {
+        func run() {}
+    }
 }
 struct Box<T> {
     func open() {}
@@ -44,6 +47,9 @@ def _calls(tmp_path: Path, files: dict[str, str]) -> set[tuple[str, str, str]]:
     ("let n = UserService().fetch() + 1", "UserService.fetch()"),
     ("return !UserService().fetch()", "UserService.fetch()"),
     ("Outer.Inner().run()", "Inner.run()"),
+    ("Box<Int>().open()", "Box.open()"),
+    ("Box<Array<Int>>().open()", "Box.open()"),
+    ("Outer.Generic<Int>().run()", "Generic.run()"),
 ])
 def test_call_on_new_instance_binds_to_its_type(tmp_path: Path, call: str, target: str) -> None:
     calls = _calls(tmp_path, {"Services.swift": SERVICES, "Main.swift": f"func go() {{\n    {call}\n}}\n"})
@@ -61,6 +67,9 @@ def test_call_on_new_instance_in_the_same_file(tmp_path: Path) -> None:
     "UserService().missing()",     # no such method
     "UnknownService().fetch()",    # a type the project does not declare
     "UserService().copy().fetch()",  # the receiver is what copy() returns
+    "Box<Int>().missing()",          # generic type, no such method
+    "UnknownBox<Int>().open()",      # generic type not declared in the project
+    "makeBox<Int>().open()",         # lowercase callee, not a type
 ])
 def test_receiver_that_names_no_method_binds_nothing(tmp_path: Path, call: str) -> None:
     calls = _calls(tmp_path, {"Services.swift": SERVICES, "Main.swift": f"func go() {{\n    {call}\n}}\n"})
