@@ -270,6 +270,109 @@ def test_plain_module_reexport_eager_module_flag(tmp_path: Path, source: str, re
     assert {call for call in _calls(result) if call[2] == "core.py"} == expected
 
 
+@pytest.mark.parametrize(("definition", "invocation", "lines"), [
+    pytest.param("def start():\n    def helper():\n        return target()\n    return helper()\n",
+                 "start()\n", [], id="direct-helper"),
+    pytest.param('def start():\n    """A plain docstring."""\n    def helper():\n'
+                 '        return target()\n    return helper()\n', "start()\n", [], id="leading-docstring"),
+    pytest.param('def reset():\n    global target\n    target = lambda: 1\n'
+                 'def start():\n    f"""{reset()}"""\n    def helper():\n'
+                 '        return target()\n    return helper()\n', "start()\n", [7], id="leading-f-string"),
+    pytest.param("def start():\n    def helper():\n        return target()\n    return helper()\n",
+                 "", [3], id="late-helper"),
+    pytest.param("def start():\n    def helper(value):\n        return target()\n    return str(helper(1))\n",
+                 "start()\n", [], id="argument"),
+    pytest.param("def start():\n    def helper():\n        return target()\n    value = helper()\n",
+                 "start()\n", [], id="assignment"),
+    pytest.param("def start():\n    def helper():\n        return target()\n    helper()\n    helper()\n",
+                 "start()\n", [], id="repeated"),
+    pytest.param("def start():\n    def helper():\n        return target()\n    return False and helper()\n",
+                 "start()\n", [3], id="short-circuit"),
+    pytest.param("def start():\n    def helper():\n        yield 0\n    return target()\n",
+                 "start()\n", [], id="unused-generator-then-direct-call"),
+    pytest.param("def start():\n    def helper():\n        return target()\n    return helper\n",
+                 "saved = start()\n", [3], id="deferred-reference"),
+    pytest.param("def start():\n    def helper():\n        return target()\n"
+                 "    saved = helper\n    helper = lambda: 0\n    helper()\n    return saved\n",
+                 "saved = start()\n", [3], id="rebound"),
+    pytest.param("def start():\n    async def helper():\n        return target()\n    return helper()\n",
+                 "saved = start()\n", [3], id="async"),
+    pytest.param("def start():\n    def helper():\n        yield target()\n    return helper()\n",
+                 "saved = start()\n", [3], id="generator"),
+    pytest.param("def start():\n    def helper(value=(yield 0)):\n        return target()\n    return helper()\n",
+                 "saved = start()\n", [3], id="yield-in-signature"),
+    pytest.param("def reset():\n    global target\n    target = lambda: 1\n"
+                 "def start():\n    def helper():\n        return target()\n    return (reset(), helper())\n",
+                 "start()\n", [6], id="earlier-call-binds-target"),
+    pytest.param("def skip(fn): return lambda: None\ndef start():\n    @skip\n    def helper():\n"
+                 "        return target()\n    return helper()\n", "start()\n", [5], id="decorated"),
+])
+def test_plain_module_reexport_eager_nested_helper(
+    tmp_path: Path, definition: str, invocation: str, lines: list[int],
+) -> None:
+    app = _write(tmp_path, "app.py", definition + invocation + "from bridge import target\n")
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    calls = [edge for edge in result["edges"] if edge["relation"] == "calls" and edge["target"] == "core_target"]
+    assert sorted({line for call in calls for line in edge_lines(call)}) == lines
+
+
+@pytest.mark.parametrize(("helper_body", "line"), [
+    pytest.param("        reset()\n        return target()\n", 8, id="separate-statements"),
+    pytest.param("        return (reset(), target())\n", 7, id="tuple"),
+])
+def test_plain_module_reexport_preserves_call_after_helper_mutation(
+    tmp_path: Path, helper_body: str, line: int,
+) -> None:
+    app = _write(tmp_path, "app.py", (
+        "def reset():\n"
+        "    global target\n"
+        "    if 'target' not in globals():\n"
+        "        target = lambda: 0\n"
+        "def start():\n"
+        "    def helper():\n"
+        f"{helper_body}"
+        "    return helper()\n"
+        "start()\n"
+        "from bridge import target\n"
+        "start()\n"
+    ))
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    call, = (edge for edge in result["edges"] if edge["relation"] == "calls" and edge["target"] == "core_target")
+    assert edge_lines(call) == [line]
+
+
+@pytest.mark.parametrize(("global_name", "setup", "lines"), [
+    pytest.param("target", "reset()\n", [6], id="same-name"),
+    pytest.param("unrelated", "reset()\n", [], id="unrelated-name"),
+    pytest.param("target", "", [], id="uncalled-reset"),
+])
+def test_plain_module_reexport_preserves_prebound_global(
+    tmp_path: Path, global_name: str, setup: str, lines: list[int],
+) -> None:
+    app = _write(tmp_path, "app.py", (
+        "def reset():\n"
+        f"    global {global_name}\n"
+        f"    {global_name} = lambda: 0\n"
+        "def start():\n"
+        "    def helper():\n"
+        "        return target()\n"
+        "    return helper()\n"
+        f"{setup}"
+        "start()\n"
+        "from bridge import target\n"
+        "start()\n"
+    ))
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    calls = [edge for edge in result["edges"] if edge["relation"] == "calls" and edge["target"] == "core_target"]
+    assert sorted({line for call in calls for line in edge_lines(call)}) == lines
+
+
 def test_plain_module_reexport_eager_call_invalidates_incremental_binding(tmp_path: Path) -> None:
     app = _write(tmp_path, "app.py", "def start(): return target()\nfrom bridge import target\n")
     bridge = _write(tmp_path, "bridge.py", "from core import target\n")

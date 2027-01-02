@@ -15,7 +15,7 @@ from graphify.extractors.base import (  # noqa: F401
     _read_source_text,
     _read_text,
 )
-from graphify.extractors.python_scope import _python_param_shadow_checker
+from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
 from graphify.rcfile import effective_suffix, get_language_overrides, set_language_overrides
@@ -3695,7 +3695,7 @@ def _parse_python_tree(path: Path):
     except Exception:
         return None
 
-def _walk_python_tree(node):
+def _walk_python_tree(node, *, skip_nested_bodies: bool = False):
     """Preorder walk of a tree-sitter tree, iteratively.
 
     The recursive ``yield from`` form built one suspended generator frame per
@@ -3708,7 +3708,11 @@ def _walk_python_tree(node):
     while stack:
         current = stack.pop()
         yield current
-        stack.extend(reversed(current.children))
+        if skip_nested_bodies and current.type in ("function_definition", "class_definition", "lambda"):
+            body = current.child_by_field_name("body")
+            stack.extend(child for child in reversed(current.children) if child != body)
+        else:
+            stack.extend(reversed(current.children))
 
 @functools.cache
 def _python_reference_queries():
@@ -4170,19 +4174,26 @@ def _python_literal_boolean(
     return values[node.id]
 
 
+def _python_inert_definition_name(node, source: bytes) -> str | None:
+    """A plain definition whose signature has no eager expressions."""
+    if (node.type != "function_definition" or node.child_by_field_name("return_type") is not None
+            or node.child_by_field_name("type_parameters") is not None):
+        return None
+    parameters = node.child_by_field_name("parameters")
+    name = node.child_by_field_name("name")
+    if (parameters is None or any(child.type not in ("identifier", "comment") for child in parameters.named_children)
+            or name is None):
+        return None
+    text = _read_text(name, source)
+    return text if text.isascii() else None
+
+
 def _python_module_if_flag(node, source: bytes, module_bindings: dict[str, list]) -> tuple[str, bool] | None:
     """Read a direct module Boolean assignment across inert statements only."""
     statement = node.prev_named_sibling
     while statement is not None and statement.type != "expression_statement":
-        if statement.type not in ("comment", "pass_statement"):
-            if (statement.type != "function_definition" or statement.child_by_field_name("return_type") is not None
-                    or statement.child_by_field_name("type_parameters") is not None):
-                return None
-            parameters = statement.child_by_field_name("parameters")
-            definition_name = statement.child_by_field_name("name")
-            if (parameters is None or any(child.type not in ("identifier", "comment") for child in parameters.named_children)
-                    or definition_name is None or not _read_text(definition_name, source).isascii()):
-                return None
+        if statement.type not in ("comment", "pass_statement") and _python_inert_definition_name(statement, source) is None:
+            return None
         statement = statement.prev_named_sibling
     if statement is None or statement.named_child_count != 1:
         return None
@@ -4286,9 +4297,81 @@ def _python_single_binding_before(name: str, offset: int, bindings: dict[str, li
     return prior[0] if len(prior) == 1 else None
 
 
+def _python_eager_function_calls(definition, source: bytes):
+    """Follow the straight-line prefix and directly invoked local definitions."""
+    pending = [definition]
+    seen: set[int] = set()
+    while pending:
+        function = pending.pop()
+        if function.id in seen or any(child.type == "async" for child in function.children):
+            continue
+        seen.add(function.id)
+        body = function.child_by_field_name("body")
+        if body is None:
+            continue
+        statements = []
+        helpers = {}
+        body_statements = body.named_children
+        first = next((statement for statement in body_statements if statement.type != "comment"), None)
+        for statement in body_statements:
+            if statement.type in ("comment", "pass_statement"):
+                continue
+            if statement == first and statement.type == "expression_statement" and statement.named_child_count == 1:
+                literal = statement.named_children[0]
+                if literal.type == "string" and literal.named_child_count:
+                    opening = literal.named_children[0]
+                    if opening.type == "string_start" and _read_text(opening, source).rstrip("'\"").lower() in ("", "r", "u"):
+                        continue
+            if not statements and (name := _python_inert_definition_name(statement, source)) is not None:
+                helpers[name] = statement
+                continue
+            if statement.type not in ("expression_statement", "return_statement"):
+                break
+            statements.append(statement)
+            # After local declarations, prove only calls in the first executable statement.
+            if helpers or statement.type == "return_statement":
+                break
+
+        if not statements:
+            continue
+        scope_kinds = {node.type for node in _walk_python_tree(body, skip_nested_bodies=True)}
+        if "yield" in scope_kinds:
+            continue  # A generator call creates it without running its body.
+        bindings = _python_module_bindings(body, source) if helpers else {}
+        parameters = _python_param_names(function.child_by_field_name("parameters"), source) if helpers else set()
+        can_follow_helpers = (
+            bool(helpers) and not scope_kinds.intersection(("global_statement", "nonlocal_statement"))
+            and all(name.isascii() for name in (*bindings, *parameters))
+        )
+        first_effect_end = body.end_byte
+        if helpers or function != definition:
+            # An earlier expression can change bindings before the next call.
+            first_effect_end = min((
+                node.end_byte for statement in statements
+                for node in _walk_python_tree(statement, skip_nested_bodies=True)
+                if node.type in ("call", "named_expression")
+            ), default=first_effect_end)
+        for name, call in _python_eager_calls(statements, source):
+            if call.start_byte >= first_effect_end:
+                continue
+            yield name, call
+            helper = helpers.get(name)
+            if not can_follow_helpers or helper is None or bindings.get(name) != [helper] or name in parameters:
+                continue
+            arguments = call.child_by_field_name("arguments")
+            if arguments is None or arguments.type != "argument_list":
+                continue
+            positional = [arg for arg in arguments.named_children if arg.type != "comment"]
+            helper_params = _python_param_names(helper.child_by_field_name("parameters"), source)
+            if len(positional) == len(helper_params) and all(
+                arg.type in ("identifier", "integer", "float", "true", "false", "none") for arg in positional
+            ):
+                pending.append(helper)
+
+
 def _python_calls_before_module_imports(
     root_node, source: bytes, module_bindings: dict[str, list],
-    imported_names: dict[str, _PythonImportBinding],
+    imported_names: dict[str, _PythonImportBinding], declared_globals: dict[int, set[str]],
 ) -> frozenset[int]:
     """Body calls reached by a direct module-load invocation before their import."""
     sites: set[int] = set()
@@ -4299,6 +4382,8 @@ def _python_calls_before_module_imports(
     if not last_import:
         return frozenset()
     pre_import_statements = (node for node in root_node.named_children if node.start_byte < last_import)
+    invocations = []
+    global_binding_ends: dict[str, int] = {}
     for name, invocation in _python_eager_calls(pre_import_statements, source, module_bindings=module_bindings):
         if invocation.start_byte >= last_import:
             continue
@@ -4315,29 +4400,23 @@ def _python_calls_before_module_imports(
                 definition = _python_single_binding_before(
                     _read_text(value, source), definition.start_byte, module_bindings,
                 )
-        if (definition is None or definition.type != "function_definition" or definition.parent != root_node
-                or any(child.type == "async" for child in definition.children)):
-            continue  # A decorated function's callable or an async body's timing is unknown here.
-        body = definition.child_by_field_name("body")
-        if body is None:
-            continue
-        statements = []
-        for statement in body.named_children:
-            if statement.type not in ("comment", "pass_statement", "expression_statement", "return_statement"):
-                break
-            statements.append(statement)
-            if statement.type == "return_statement":
-                break
-        before_import = {
-            call.start_byte for callee, call in _python_eager_calls(statements, source)
+        if definition is None or definition.type != "function_definition" or definition.parent != root_node:
+            continue  # A decorated function's callable is unknown here.
+        invocations.append((definition, invocation))
+        if (names := declared_globals.get(definition.id)) and not any(child.type == "async" for child in definition.children):
+            end: int = invocation.end_byte
+            for global_name in names:
+                global_binding_ends[global_name] = min(global_binding_ends.get(global_name, end), end)
+    for definition, invocation in invocations:
+        sites.update(
+            call.start_byte for callee, call in _python_eager_function_calls(definition, source)
             if (binding := imported_names.get(callee)) is not None
             and binding.module_import_end is not None and invocation.start_byte < binding.module_import_end
             and callee not in _PYTHON_BUILTIN_NAMES
+            # An argument call can finish before its containing invocation starts running.
+            and global_binding_ends.get(callee, invocation.end_byte) >= invocation.end_byte
             and not any(b.start_byte < invocation.end_byte for b in module_bindings.get(callee, ()))
-        }
-        # Invoking a generator creates it without running its body.
-        if before_import and not any(node.type == "yield" for node in _walk_python_tree(body)):
-            sites.update(before_import)
+        )
     return frozenset(sites)
 
 
@@ -4607,11 +4686,27 @@ def _collect_python_facts_for_path(
             if parent == root_node:
                 facts.python_module_callable_bindings.add((file_path, name))
 
+    declared_globals: dict[int, set[str]] = {}
+    generator_definitions: set[int] = set()
     for node in _walk_python_tree(root_node):
         if node.type == "function_definition":
             body = node.child_by_field_name("body")
             if body is not None:
                 function_bodies.append((body.start_byte, body.end_byte))
+        elif node.type in ("global_statement", "yield"):
+            child, scope = node, node.parent
+            while scope is not None:
+                if (scope.type in ("function_definition", "lambda", "class_definition")
+                        and scope.child_by_field_name("body") == child):
+                    break
+                child, scope = scope, scope.parent
+            if scope is not None and scope.type == "function_definition" and scope.parent == root_node:
+                if node.type == "yield":
+                    generator_definitions.add(scope.id)
+                else:
+                    declared_globals.setdefault(scope.id, set()).update(
+                        _read_text(name, source) for name in node.named_children if name.type == "identifier"
+                    )
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4740,10 +4835,12 @@ def _collect_python_facts_for_path(
                     node.start_point[0] + 1,
                 )
             )
+    for definition_id in generator_definitions:
+        declared_globals.pop(definition_id, None)
     scopes = _PythonImportScopes(
         {local: tuple(ranges) for local, ranges in local_import_scopes.items()},
         tuple(function_bodies),
-        _python_calls_before_module_imports(root_node, source, module_bindings, imported_names)
+        _python_calls_before_module_imports(root_node, source, module_bindings, imported_names, declared_globals)
         if static_module_imports and imported_names else frozenset(),
     )
     if unresolved and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
