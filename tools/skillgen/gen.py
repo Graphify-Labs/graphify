@@ -1539,6 +1539,36 @@ def _is_terse_routing_line(line: str) -> bool:
     return line.strip() in _TERSE_ROUTING_BLOCK_LINES
 
 
+def _is_needs_update_dot_fix_removed_line(line: str) -> bool:
+    """Whether a removed line is the pre fix #2671 dotted cleanup line.
+
+    The cleanup step's ``rm -f`` targeted ``graphify-out/.needs_update`` (with a
+    leading dot), but every writer/reader of the flag — ``watch.py``'s
+    ``needs_update`` path and ``cli.py``'s ``out_path("needs_update")`` check —
+    uses the name WITHOUT a dot. So the cleanup line never matched the real
+    file and any staleness check an agent wrote against the documented
+    (dotted) name silently never fired.
+
+    This predicate and _is_needs_update_dot_fix_added_line are split by
+    direction on purpose: a line is sanctioned as removed only when it is this
+    OLD dotted form, and sanctioned as added only when it is the NEW dotless
+    form checked by the other predicate. A single predicate covering both
+    forms would also sanction a future diff going the other way (a regression
+    that adds the dotted line back and removes the dotless one), which would
+    defeat the guard this fix exists to add.
+    """
+    return line.strip() == "rm -f graphify-out/.needs_update 2>/dev/null || true"
+
+
+def _is_needs_update_dot_fix_added_line(line: str) -> bool:
+    """Whether an added line is the post fix #2671 dotless cleanup line.
+
+    See _is_needs_update_dot_fix_removed_line for why the old and new forms
+    are checked by two direction scoped predicates instead of one.
+    """
+    return line.strip() == "rm -f graphify-out/needs_update 2>/dev/null || true"
+
+
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
@@ -1577,10 +1607,36 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_get_section_tool_line,
 )
 
+# Predicates that must sanction only one direction of the multiset diff: a
+# line sanctioned as removed here must not also be sanctioned as added, and
+# vice versa, otherwise a regression that reintroduces the old, wrong form
+# would slip past the round trip guard unnoticed. Most change classes above
+# do not need this split because their old and new text never collide across
+# directions; add a predicate here only when that assumption would otherwise
+# be violated (see _is_needs_update_dot_fix_removed_line for why #2671
+# needed it).
+_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS = (
+    _is_needs_update_dot_fix_removed_line,
+)
+_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS = (
+    _is_needs_update_dot_fix_added_line,
+)
 
-def _is_sanctioned_monolith_diff(line: str) -> bool:
-    """Whether a single added/removed monolith line is an allowed change."""
-    return not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS)
+
+def _is_sanctioned_monolith_diff(line: str, *, added: bool) -> bool:
+    """Whether a single added/removed monolith line is an allowed change.
+
+    ``added`` says which side of the multiset diff ``line`` came from, so a
+    direction scoped predicate (see ``_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS``/
+    ``_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS``) only sanctions it on its own
+    side.
+    """
+    if not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS):
+        return True
+    direction_preds = (
+        _SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS if added else _SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS
+    )
+    return any(pred(line) for pred in direction_preds)
 
 
 def monolith_roundtrip(platform: Platform) -> list[str]:
@@ -1617,8 +1673,14 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
-        if _is_sanctioned_monolith_diff(line):
+    for line in added.elements():
+        if _is_sanctioned_monolith_diff(line, added=True):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
+        if _is_sanctioned_monolith_diff(line, added=False):
             continue
         problems.append(
             f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
