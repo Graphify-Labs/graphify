@@ -173,8 +173,9 @@ def test_merge_keeps_live_protocol_id_when_dropped_impl_shares_it():
          "relation": "implements", "source_file": "Other.m"},
     ]
     _merge_decl_def_classes(nodes, edges)
-    assert edges[0]["target"] == "feature_feature"
-    protocol = next(n for n in nodes if n["id"] == "feature_feature")
+    target = edges[0]["target"]
+    assert target == "feature_feature"
+    protocol = next(n for n in nodes if n["id"] == target)
     assert protocol["label"] == "<Feature>"
     cls = next(n for n in nodes if n["id"] == "feature_feature_class")
     assert Path(cls["definition_file"]).name == "Feature.m"
@@ -189,9 +190,9 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
          "source_file": "Foo.h", "_objc_class_base_id": "foo"},
         {"id": "foo", "label": "Foo", "file_type": "code", "source_file": "Foo.m"},
         {"id": "foo_bar_render", "label": "-render", "file_type": "code",
-         "source_file": "Foo.h"},
+         "source_file": "Foo.h", "_objc_container_id": "foo_bar"},
         {"id": "foo_bar_render", "label": "-render", "file_type": "code",
-         "source_file": "Foo.m"},
+         "source_file": "Foo.m", "_objc_container_id": "foo_bar"},
     ]
     edges = [
         {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
@@ -204,3 +205,4 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
     assert len(renders) == 1
     assert Path(renders[0]["source_file"]).name == "Foo.h"
     assert Path(renders[0]["definition_file"]).name == "Foo.m"
+    assert all("_objc_container_id" not in n for n in nodes)

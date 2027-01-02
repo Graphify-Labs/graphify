@@ -897,22 +897,24 @@ def extract_objc(path: Path) -> dict:
             parts = [_read(c) for c in node.children if c.type == "identifier"]
             method_name = "".join(parts) if parts else None
             if method_name:
-                plain_nid = _make_id(container, method_name)
                 method_nid = _underscore_salted_nid(
-                    plain_nid, method_name, method_name_groups,
+                    _make_id(container, method_name), method_name, method_name_groups,
                 )
                 markers = _CALLABLE
                 if container_kind == "protocol":
                     markers = _CALLABLE + ("_objc_protocol_member",)
                 elif container_kind == "class":
                     markers = _CALLABLE + ("_objc_class_member",)
-                extra = None
                 base_container = container_base_ids.get(container)
+                extra = {"_objc_container_id": base_container or container}
                 if base_container:
+                    salted_nid = _underscore_salted_nid(
+                        _make_id(container, method_name), method_name, method_name_groups,
+                    )
                     base_method_nid = _make_id(base_container, method_name)
-                    if method_nid != plain_nid:
-                        base_method_nid = _make_id(base_method_nid, method_nid.rsplit("_", 1)[-1])
-                    extra = {"_objc_base_id": base_method_nid}
+                    if salted_nid != _make_id(container, method_name):
+                        base_method_nid = _make_id(base_method_nid, salted_nid.rsplit("_", 1)[-1])
+                    extra["_objc_base_id"] = base_method_nid
                 add_node(method_nid, f"{prefix}{method_name}", line, markers, extra=extra)
                 arity = sum(c.type == "method_parameter" for c in node.children)
                 selectors[container, prefix, tuple(parts), arity] = method_nid
