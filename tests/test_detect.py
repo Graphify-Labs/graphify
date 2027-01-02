@@ -251,6 +251,23 @@ def test_classify_attention_paper():
         assert result == FileType.PAPER
 
 
+@pytest.mark.filterwarnings("error")
+def test_quoted_graphifyignore_pattern_warns_without_changing_git_syntax(tmp_path, capsys):
+    ignore = tmp_path / ".graphifyignore"
+    ignore.write_text('# comment\n"team notes/"\n', encoding="utf-8")
+    patterns = _load_graphifyignore(tmp_path)
+    _load_graphifyignore(tmp_path, gitignore=False)
+    warning = capsys.readouterr().err
+    assert warning.count(".graphifyignore:2:") == 1
+    assert "quotes are literal" in warning
+    assert (tmp_path, '"team notes/"') in patterns
+
+    ignore.write_text("team notes/\n", encoding="utf-8")
+    (tmp_path / "team notes").mkdir()
+    (tmp_path / "team notes" / "draft.md").write_text("draft", encoding="utf-8")
+    assert not detect(tmp_path)["files"]["document"]
+
+
 def test_graphifyignore_excludes_file(tmp_path):
     """Files matching .graphifyignore patterns are excluded from detect()."""
     (tmp_path / ".graphifyignore").write_text("vendor/\n*.generated.py\n")
