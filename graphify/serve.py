@@ -84,6 +84,8 @@ def _read_graph(graph_path: str) -> nx.Graph:
     G = json_graph.node_link_graph(
         dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
     )
+    # Loader-owned context, not part of the serialized graph metadata.
+    G._graphify_source_path = resolved
     G.graph["_logical_directed"] = _logical_directed
     # node_link_graph drops top-level keys other than data["graph"], so the
     # build commit export.to_json writes there is stashed by hand (#3354).
@@ -3769,7 +3771,10 @@ def _build_server(graph_path: str):
         )
 
     def _tool_get_node(arguments: dict) -> str:
-        from graphify.sections import is_section_node as _is_section_node
+        from graphify.sections import (
+            is_section_node as _is_section_node,
+            section_root as _section_root,
+        )
 
         raw = _node_arg(arguments)
         if not raw:
@@ -3798,7 +3803,7 @@ def _build_server(graph_path: str):
                f"{sanitize_label(str(d.get('definition_location', '')))}"]
               if d.get("definition_file") else []),
             *(["  Section: get_section returns this Markdown section's text"]
-              if _is_section_node(d) else []),
+              if _is_section_node(d, root=_section_root(Path(active_graph_path))) else []),
             f"  Type: {sanitize_label(str(d.get('file_type', '')))}",
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
@@ -3817,14 +3822,15 @@ def _build_server(graph_path: str):
         raw = _node_arg(arguments)
         if not raw:
             return "Provide a node label or id (accepted keys: label, node_id, id)."
-        nid, err = resolve_section_query(G, raw)
+        root = section_root(Path(active_graph_path))
+        nid, err = resolve_section_query(G, raw, root=root)
         if nid is None:
             return err
         d = G.nodes[nid]
         max_chars, err = _safe_int_arg(arguments, "max_chars", DEFAULT_MAX_CHARS, min_val=1)
         if err is not None:
             return err
-        section, reason = read_section(d, section_root(Path(active_graph_path)), max_chars)
+        section, reason = read_section(d, root, max_chars)
         if section is None:
             return sanitize_label(reason)
         return format_section(section, sanitize_label(d.get("label", nid)))

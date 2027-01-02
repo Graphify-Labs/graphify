@@ -1534,7 +1534,10 @@ def _load_cli_graph(gp: Path):
         raw = dict(raw, links=raw["edges"])
     raw = {**raw, "directed": True}
     raw = dict(raw, nodes=consumed(raw["nodes"]), links=consumed(raw["links"]))
-    return json_graph.node_link_graph(raw, edges="links")
+    graph = json_graph.node_link_graph(raw, edges="links")
+    # Keep the on-disk location outside the serialized graph metadata.
+    graph._graphify_source_path = gp.resolve()
+    return graph
 
 
 def _hook_strict_enabled(flag: bool) -> bool:
@@ -3509,12 +3512,13 @@ def dispatch_command(cmd: str) -> None:
                     sys.exit(1)
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
-        nid, refusal = resolve_section_query(G, label)
+        root = section_root(gp)
+        nid, refusal = resolve_section_query(G, label, root=root)
         if nid is None:
             print(refusal)
             sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(refusal) else EXIT_NOT_FOUND)
         d = G.nodes[nid]
-        section, reason = read_section(d, section_root(gp), max_chars)
+        section, reason = read_section(d, root, max_chars)
         if section is None:
             print(reason, file=sys.stderr)
             sys.exit(1)

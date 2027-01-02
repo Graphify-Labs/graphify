@@ -268,3 +268,154 @@ def test_mcp_get_section_and_get_node_hint(tmp_path: Path) -> None:
     assert "Max 30s." in text
     assert "Refunds take 5 days." in scoped
     assert "get_section returns" in node
+
+
+def test_read_section_and_resolve_honor_graphifyrc_markdown_override(tmp_path: Path) -> None:
+    from graphify.rcfile import set_language_overrides
+    from graphify.sections import is_section_node
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / ".graphifyrc").write_text("language.txt=markdown\n", encoding="utf-8")
+    notes = root / "notes.txt"
+    notes.write_text(DOC, encoding="utf-8")
+    assert _rebuild_code(root, acquire_lock=False, no_cluster=True) is True
+
+    other = tmp_path / "other"
+    other.mkdir()
+    py_md = tmp_path / "py_md"
+    py_md.mkdir()
+    (py_md / ".graphifyrc").write_text("language.md=python\n", encoding="utf-8")
+
+    try:
+        set_language_overrides(None)
+        graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        retry_node = next(
+            n
+            for n in graph["nodes"]
+            if n.get("label") == "Retry policy" and n.get("source_file") == "notes.txt"
+        )
+        section, reason = read_section(retry_node, root)
+        assert section is not None, reason
+        assert "Retries 3 times with backoff." in section.text
+
+        G = nx.DiGraph()
+        G.add_node("retry_code", label="Retry policy", file_type="code",
+                   source_file="retry.py", source_location="L1")
+        G.add_node("retry_doc", **{k: v for k, v in retry_node.items() if k != "id"})
+        assert resolve_section_query(G, "Retry policy", root=root) == ("retry_doc", "")
+
+        set_language_overrides({".txt": ".md"})
+        assert is_section_node(retry_node, root=other) is False
+        assert is_section_node(
+            {"label": "Intro", "node_kind": "heading", "source_file": "design.md"},
+            root=py_md,
+        ) is False
+    finally:
+        set_language_overrides(None)
+
+
+def test_cli_and_mcp_section_honor_graphifyrc_markdown_override(tmp_path: Path) -> None:
+    from tests.test_serve_http import _call_tool, _client, _init_session
+    import graphify.serve as serve_mod
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / ".graphifyrc").write_text("language.txt=markdown\n", encoding="utf-8")
+    (root / "notes.txt").write_text(DOC, encoding="utf-8")
+    assert _rebuild_code(root, acquire_lock=False, no_cluster=True) is True
+
+    out = _run_cli(root, "Retry policy")
+    assert out.returncode == 0, out.stderr
+    assert "notes.txt:L8-L15" in out.stdout
+    assert "Max 30s." in out.stdout
+
+    app = serve_mod._build_http_app(str(root / "graphify-out" / "graph.json"),
+                                    json_response=True)
+    with _client(app) as client:
+        headers = _init_session(client)
+        text = _call_tool(client, headers, "get_section", {"label": "Limits"}, rid=2)
+        node = _call_tool(client, headers, "get_node", {"label": "Limits"}, rid=3)
+    assert text.startswith("Section: Limits  [notes.txt:L14-L15]"), text
+    assert "Max 30s." in text
+    assert "get_section returns" in node
+
+
+def test_rootless_resolution_does_not_borrow_another_projects_overrides(tmp_path: Path) -> None:
+    from graphify.rcfile import activate_language_overrides, get_language_overrides, set_language_overrides
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".graphifyrc").write_text("language.md=python\n", encoding="utf-8")
+    graph = nx.DiGraph()
+    graph.add_node("code", label="Intro", file_type="code", source_file="a.py")
+    graph.add_node("heading", label="Intro", node_kind="heading", source_file="a.md")
+    previous = get_language_overrides()
+    try:
+        activate_language_overrides(other)
+        assert resolve_section_query(graph, "Intro") == ("heading", "")
+        assert get_language_overrides() == {".md": ".py"}
+    finally:
+        set_language_overrides(previous)
+
+
+def test_cli_section_warns_once_for_invalid_config_but_reads_builtin_markdown(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    (root / ".graphifyrc").write_text("language.txt=markdown\nbad line\n", encoding="utf-8")
+    result = _run_cli(root, "Retry policy")
+    assert result.returncode == 0, result.stderr
+    assert "Retries 3 times" in result.stdout
+    assert result.stderr.count("warning: ignoring .graphifyrc") == 1
+    assert "line 2" in result.stderr
+
+
+def test_section_reports_config_read_errors_without_changing_active_overrides(
+    doc: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from graphify.rcfile import get_language_overrides, set_language_overrides
+
+    rc = doc.parent / ".graphifyrc"
+    rc.write_text("language.txt=markdown\n", encoding="utf-8")
+    node = _node(doc, "Refunds")
+    real_read_text = Path.read_text
+
+    def unreadable(path, *args, **kwargs):
+        if path == rc:
+            raise PermissionError("unreadable test config")
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    previous = get_language_overrides()
+    try:
+        set_language_overrides({".txt": ".py"})
+        section, reason = read_section(node, doc.parent)
+        assert section is not None, reason
+        assert "unreadable test config" in capsys.readouterr().err
+        assert get_language_overrides() == {".txt": ".py"}
+    finally:
+        set_language_overrides(previous)
+
+
+@pytest.mark.parametrize("loader", ["cli", "mcp"])
+def test_rootless_resolution_uses_loaded_graphs_own_project(tmp_path: Path, loader: str) -> None:
+    from graphify.cli import _load_cli_graph
+    from graphify.rcfile import get_language_overrides, set_language_overrides
+    from graphify.serve import _read_graph
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / ".graphifyrc").write_text("language.txt=markdown\n", encoding="utf-8")
+    gp = root / "graphify-out" / "graph.json"
+    gp.parent.mkdir()
+    gp.write_text(json.dumps({"nodes": [
+        {"id": "code", "label": "Intro", "file_type": "code", "source_file": "a.py"},
+        {"id": "heading", "label": "Intro", "node_kind": "heading", "source_file": "a.txt"},
+    ], "links": []}), encoding="utf-8")
+    graph = _load_cli_graph(gp) if loader == "cli" else _read_graph(str(gp))
+    previous = get_language_overrides()
+    try:
+        set_language_overrides({".txt": ".py"})
+        assert resolve_section_query(graph, "Intro") == ("heading", "")
+        assert get_language_overrides() == {".txt": ".py"}
+    finally:
+        set_language_overrides(previous)
