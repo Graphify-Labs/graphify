@@ -1255,6 +1255,22 @@ def _retarget_imports_to_context_file_nodes(
             edge["target"] = next(iter(ids))
 
 
+def _node_is_file_level(node: dict) -> bool:
+    """Whether *node* is a file-level record: its label is its own path's basename.
+
+    A file node's id is the module's own id, so a same-id symbol stub is a
+    different entity, not a duplicate of it (#6500).
+    """
+    source = node.get("source_file")
+    if not source:
+        return False
+    label = str(node.get("label") or "")
+    if not label:
+        return False
+    posix = str(source).replace("\\", "/")
+    return label == posix.rsplit("/", 1)[-1] or ("/" in label and posix.endswith("/" + label))
+
+
 def _disambiguate_colliding_node_ids(
     nodes: list[dict],
     edges: list[dict],
@@ -1303,12 +1319,45 @@ def _disambiguate_colliding_node_ids(
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
     taken_stub_ids = frozenset(context_stub_ids or ())
+
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
             # Alone in this batch, but a file outside it holds the same stub.
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
+        # A file node keeps its canonical id (#6500). When the other holder of that
+        # id is a sourceless stub — an annotation naming an imported class whose
+        # name normalizes to the module stem, `MinHash` in `minhash.py` — salting
+        # the FILE node renames the file itself (`minhash` -> `minhash_py_minhash`)
+        # and moves its contains/imports_from anchor. Salt the stub instead and
+        # move the edges that name it, so the unique-stub rewire can still bind it
+        # to the definition it labels.
+        file_holders = [node for node in group if _node_is_file_level(node)]
+        if len(file_holders) == 1 and all(
+            node is file_holders[0] or not node.get("source_file") for node in group
+        ):
+            keeper = file_holders[0]
+            keeper_source = str(keeper.get("source_file") or "")
+            for node in group:
+                if node is keeper:
+                    continue
+                stub_id = _make_id(old_id, "stub")
+                node["id"] = stub_id
+                for edge in edges:
+                    if edge.get("target") != old_id:
+                        continue
+                    if str(edge.get("source_file") or "") == keeper_source:
+                        continue
+                    # An import edge names the module, which IS the file node: keep
+                    # it on the canonical id. Only symbol references move to the stub.
+                    if edge.get("relation") in ("imports", "imports_from", "re_exports"):
+                        continue
+                    edge["target"] = stub_id
+                for raw_call in raw_calls:
+                    if raw_call.get("callee_id") == old_id:
+                        raw_call["callee_id"] = stub_id
+            continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
         # ``_make_id(source_key, old_id)`` — source_key is the raw repo-relative
