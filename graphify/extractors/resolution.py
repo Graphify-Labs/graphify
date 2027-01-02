@@ -1338,6 +1338,15 @@ def _disambiguate_colliding_node_ids(
         if node.get("source_file") and not _node_is_file_level(node)
         and node.get("label")
     }
+    # Every label the graph knows a definition for: the batch plus the persisted
+    # context. Used only to tell "the definition is outside this batch" (leave the
+    # file node alone) from "the name is defined nowhere" (#6500 follow-up).
+    all_definition_labels = defined_labels | {
+        _make_id(str(node.get("label") or ""))
+        for node in (context_nodes or ())
+        if isinstance(node, dict) and node.get("source_file")
+        and not _node_is_file_level(node) and node.get("label")
+    }
 
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
@@ -1356,7 +1365,12 @@ def _disambiguate_colliding_node_ids(
         if len(file_holders) == 1 and all(
             node is file_holders[0] or not node.get("source_file") for node in group
         ) and all(
+            # Either the stub's label is defined in this batch, so the unique-stub
+            # rewire can bind it, or it is defined nowhere in it, so nothing can
+            # bind either way and keeping the file node canonical still loses no
+            # reference: the stub keeps its own salted id and its edges follow it.
             _make_id(str(node.get("label") or "")) in defined_labels
+            or _make_id(str(node.get("label") or "")) not in all_definition_labels
             for node in group if not node.get("source_file")
         ) and not any(
             edge.get("target") == old_id
