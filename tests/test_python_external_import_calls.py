@@ -133,6 +133,64 @@ def test_python_call_through_plain_module_reexport(tmp_path: Path, app_source: s
     assert _calls(incremental, result["nodes"]) == _calls(result)
 
 
+@pytest.mark.parametrize(("source", "resolves"), [
+    ("def start(): return target()\nstart()\nfrom bridge import target\n", False),
+    ("def start(): return target()\nresult = start()\nfrom bridge import target\n", False),
+    ("def start(): return forwarded()\nstart()\nfrom bridge import target as forwarded\n", False),
+    ("def start(): return target()\nstart()\nfrom bridge import target\nstart()\n", False),
+    ("def start(): return target()\nstr(start())\nfrom bridge import target\n", False),
+    ("def start(): return target()\nclass Runner:\n    def use(self, value): pass\n"
+     "runner = Runner()\nrunner.use(start())\nfrom bridge import target\n", False),
+    ("def start(): return target()\n[start()]\nfrom bridge import target\n", False),
+    ("def start(): return target()\nstart() and False\nfrom bridge import target\n", False),
+    ("def start(): return target()\ncafé = 1; start(); from bridge import target\n", False),
+    ("def start():\n    x = 1\n    return x + target()\nstart()\nfrom bridge import target\n", False),
+    ("def start(): return target()\ndef other(x=start()): pass\nfrom bridge import target\n", False),
+    ("def start(): return target()\n@start()\ndef other(): pass\nfrom bridge import target\n", False),
+    ("def start(): return target()\nfrom bridge import target\nstart()\n", True),
+    ("def start(): return target()\ncallback = start\nfrom bridge import target\n", True),
+    ("def start(): return target()\nif flag: start()\nfrom bridge import target\n", True),
+    ("def start(): return target()\nFalse and start()\nfrom bridge import target\n", True),
+    ("def start():\n    if flag: return 0\n    return target()\nstart()\nfrom bridge import target\n", True),
+    ("def start(): return target()\ntry: start()\nexcept NameError: pass\nfrom bridge import target\nstart()\n", True),
+    ("def start():\n    try: return target()\n    except NameError: pass\nstart()\nfrom bridge import target\n", True),
+    ("async def start(): return target()\npending = start()\nfrom bridge import target\n", True),
+    ("def start():\n    target()\n    yield 1\npending = start()\nfrom bridge import target\n", True),
+    ("target = lambda: None\ndef start(): return target()\nstart()\nfrom bridge import target\n", True),
+    ("def start(x): return target()\nstart(target := lambda: None)\nfrom bridge import target\n", True),
+], ids=[
+    "eager-call", "eager-assignment", "eager-alias", "unreachable-later-call", "eager-argument",
+    "qualified-call-argument", "list-display", "eager-boolean-operand", "same-line-import",
+    "straight-line-body", "eager-default", "eager-decorator", "invoke-after-import",
+    "deferred-reference", "conditional-invocation", "short-circuit", "conditional-body",
+    "caught-invocation", "caught-body", "async", "generator", "prior-binding", "binding-in-argument",
+])
+def test_plain_module_reexport_respects_eager_invocation(tmp_path: Path, source: str, resolves: bool) -> None:
+    app = _write(tmp_path, "app.py", source)
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    result = extract([app, bridge, core], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    expected = {("start()", "target()", "core.py", "EXTRACTED")} if resolves else set()
+    assert _calls(result) == expected
+
+
+def test_plain_module_reexport_eager_call_invalidates_incremental_binding(tmp_path: Path) -> None:
+    app = _write(tmp_path, "app.py", "def start(): return target()\nfrom bridge import target\n")
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
+    original = extract([app, bridge, core], **options)
+    assert _calls(original) == {("start()", "target()", "core.py", "EXTRACTED")}
+
+    _write(tmp_path, "app.py", "def start(): return target()\nstart()\nfrom bridge import target\n")
+    result = extract(
+        [app], **options,
+        resolution_context_nodes=original["nodes"],
+        resolution_context_edges=original["edges"],
+    )
+    assert not _calls(result, original["nodes"])
+
+
 def test_plain_module_reexport_keeps_each_call_site(tmp_path: Path) -> None:
     app = _write(tmp_path, "app.py", (
         "from bridge import target\n"

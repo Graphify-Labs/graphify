@@ -8,6 +8,7 @@ from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES
 from graphify.extractors.models import _TsCallableScopeFacts
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
+    _PYTHON_BUILTIN_NAMES,
     _file_stem,
     _make_id,
     _read_source_bytes,
@@ -4125,6 +4126,37 @@ def _python_call_identifier(node, source: bytes) -> str | None:
         return _read_text(function_node, source)
     return None
 
+
+def _python_eager_calls(nodes, source: bytes):
+    """Bare calls in straight-line expressions and definition-time expressions."""
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        if node.type in (
+            "expression_statement", "return_statement", "parenthesized_expression",
+            "binary_operator", "unary_operator", "not_operator", "argument_list",
+            "list", "tuple", "set", "dictionary", "pair", "decorated_definition", "decorator",
+        ):
+            pending.extend(node.named_children)
+        elif node.type == "boolean_operator":
+            left = node.child_by_field_name("left")
+            if left is not None:
+                pending.append(left)  # The right operand can be short-circuited.
+        elif node.type in ("assignment", "keyword_argument", "default_parameter", "typed_default_parameter"):
+            value = node.child_by_field_name("right" if node.type == "assignment" else "value")
+            if value is not None:
+                pending.append(value)
+        elif node.type == "function_definition":
+            parameters = node.child_by_field_name("parameters")
+            if parameters is not None:
+                pending.extend(parameters.named_children)
+        elif node.type == "call":
+            if (name := _python_call_identifier(node, source)) is not None:
+                yield name, node
+            arguments = node.child_by_field_name("arguments")
+            if arguments is not None:
+                pending.append(arguments)
+
 @dataclass(frozen=True)
 class _PythonImportBinding:
     target: tuple[str, str, str | None]
@@ -4137,6 +4169,53 @@ class _PythonImportBinding:
 class _PythonImportScopes:
     local_imports: dict[str, tuple[tuple[int, int, int, int], ...]]
     function_bodies: tuple[tuple[int, int], ...]
+    pre_import_sites: frozenset[int] = frozenset()
+
+
+def _python_calls_before_module_imports(
+    root_node, source: bytes, module_bindings: dict[str, list],
+    imported_names: dict[str, _PythonImportBinding],
+) -> frozenset[int]:
+    """Body calls reached by a direct module-load invocation before their import."""
+    sites: set[int] = set()
+    last_import = max(
+        (b.module_import_end or 0 for b in imported_names.values() if b.stays_bound and b.target[2] is not None),
+        default=0,
+    )
+    if not last_import:
+        return frozenset()
+    pre_import_statements = (node for node in root_node.named_children if node.start_byte < last_import)
+    for name, invocation in _python_eager_calls(pre_import_statements, source):
+        if invocation.start_byte >= last_import:
+            continue
+        definitions = [b for b in module_bindings.get(name, ()) if b.start_byte < invocation.start_byte]
+        if len(definitions) != 1:
+            continue
+        definition = definitions[0]
+        if (definition.type != "function_definition" or definition.parent != root_node
+                or any(child.type == "async" for child in definition.children)):
+            continue  # A decorated function's callable or an async body's timing is unknown here.
+        body = definition.child_by_field_name("body")
+        if body is None:
+            continue
+        statements = []
+        for statement in body.named_children:
+            if statement.type not in ("comment", "pass_statement", "expression_statement", "return_statement"):
+                break
+            statements.append(statement)
+            if statement.type == "return_statement":
+                break
+        before_import = {
+            call.start_byte for callee, call in _python_eager_calls(statements, source)
+            if (binding := imported_names.get(callee)) is not None
+            and binding.module_import_end is not None and invocation.start_byte < binding.module_import_end
+            and callee not in _PYTHON_BUILTIN_NAMES
+            and not any(b.start_byte < invocation.end_byte for b in module_bindings.get(callee, ()))
+        }
+        # Invoking a generator creates it without running its body.
+        if before_import and not any(node.type == "yield" for node in _walk_python_tree(body)):
+            sites.update(before_import)
+    return frozenset(sites)
 
 
 def _extend_symbol_resolution_facts(
@@ -4541,6 +4620,8 @@ def _collect_python_facts_for_path(
     scopes = _PythonImportScopes(
         {local: tuple(ranges) for local, ranges in local_import_scopes.items()},
         tuple(function_bodies),
+        _python_calls_before_module_imports(root_node, source, module_bindings, imported_names)
+        if static_module_imports and imported_names else frozenset(),
     )
     if unresolved and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
         facts.python_unresolved_imports[_resolve_cached(path)] = unresolved
@@ -4592,8 +4673,10 @@ def _apply_python_import_bindings(
                 # Function bodies can run after module initialization. Eager
                 # expressions still need the import to precede the call.
                 start = site[0]
-                if start >= binding.module_import_end or any(
-                    first <= start < last for first, last in import_scopes.function_bodies
+                if start >= binding.module_import_end or (
+                    start not in import_scopes.pre_import_sites and any(
+                        first <= start < last for first, last in import_scopes.function_bodies
+                    )
                 ):
                     call["_python_stable_from_import"] = True
         call["_python_import_binding"] = binding.target
