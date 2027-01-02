@@ -176,18 +176,24 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
         {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
          "source_file": "Foo.m"},
     ]
+    assert {
+        n["_objc_container_id"] for n in nodes if n.get("label") == "-render"
+    } == {"foo_bar"}
     _merge_decl_def_classes(nodes, edges)
     renders = [n for n in nodes if n.get("label") == "-render"]
     assert len(renders) == 1
     assert renders[0]["id"] == "foo_bar_render"
     assert Path(renders[0]["source_file"]).name == "Foo.h"
     assert Path(renders[0]["definition_file"]).name == "Foo.m"
-    bar = next(n for n in nodes if n["id"] == "foo_bar")
-    assert bar["label"] == "Foo_Bar"
-    assert Path(bar["source_file"]).name == "Foo.h"
-    assert Path(bar["definition_file"]).name == "Foo.m"
+    foo_ids = {n["id"] for n in nodes if n.get("label") in ("<Foo>", "Foo")}
+    assert foo_ids == {"foo", "foo_class"}
+    assert not any(e["source"] in foo_ids for e in edges)
     assert len(edges) == 1
     assert {(e["source"], e["target"]) for e in edges} == {
         ("foo_bar", "foo_bar_render"),
     }
+    bar = next(n for n in nodes if n["id"] == "foo_bar")
+    assert bar["label"] == "Foo_Bar"
+    assert Path(bar["source_file"]).name == "Foo.h"
+    assert Path(bar["definition_file"]).name == "Foo.m"
     assert all("_objc_container_id" not in n for n in nodes)
