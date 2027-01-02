@@ -10,8 +10,9 @@ import networkx as nx
 from graphify.build import edge_datas
 
 # Builtin/mock names that can appear as annotation-derived nodes in pre-existing
-# graphs. Excluded from god-node ranking so they don't displace real abstractions
-# even if they weren't filtered at extraction time (#1147).
+# graphs. Excluded from god-node ranking and surprising connections so they
+# don't displace real abstractions even if they weren't filtered at extraction
+# time (#1147, #6507).
 _BUILTIN_NOISE_LABELS = frozenset({
     "str", "int", "float", "bool", "bytes", "bytearray", "complex", "object",
     "True", "False",
@@ -21,7 +22,7 @@ _BUILTIN_NOISE_LABELS = frozenset({
     "Path", "Any", "Optional", "List", "Dict", "Set", "Tuple", "Union",
     "Callable", "Type", "ClassVar", "Final", "Literal", "Protocol",
     "Counter", "defaultdict", "OrderedDict", "datetime", "Enum",
-    "os", "sys", "re", "json", "io", "abc", "typing",
+    "os", "sys", "re", "json", "io", "abc", "typing", "argparse", "subprocess",
     # Swift / Foundation / SwiftUI framework symbols and module imports that
     # otherwise dominate god-node rankings on Swift codebases (#2147)
     "Foundation", "SwiftUI", "UIKit", "AppKit", "Combine",
@@ -109,6 +110,12 @@ _JSON_NOISE_LABELS: frozenset[str] = frozenset({
 })
 
 
+def _is_builtin_noise_node(G: nx.Graph, node_id: str) -> bool:
+    """True for builtin/stdlib stub nodes (``json``, ``argparse``, ...) that
+    must not surface as god nodes or surprising connections (#6507)."""
+    return G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS
+
+
 def _is_json_key_node(G: nx.Graph, node_id: str) -> bool:
     attrs = G.nodes[node_id]
     raw_src = attrs.get("source_file")
@@ -164,7 +171,7 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
         # file_type exclusion the rest of this module applies.
         if G.nodes[node_id].get("file_type") in ("document", "paper", "image"):
             continue
-        if G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS:
+        if _is_builtin_noise_node(G, node_id):
             continue
         result.append({
             "id": node_id,
@@ -377,6 +384,8 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
             continue
         if _is_file_node(G, u) or _is_file_node(G, v):
             continue
+        if _is_builtin_noise_node(G, u) or _is_builtin_noise_node(G, v):
+            continue
 
         u_source = G.nodes[u].get("source_file", "")
         v_source = G.nodes[v].get("source_file", "")
@@ -435,9 +444,11 @@ def _cross_community_surprises(
         if G.number_of_nodes() > 5000:
             return []
         betweenness = nx.edge_betweenness_centrality(G)
-        top_edges = sorted(betweenness.items(), key=lambda x: x[1], reverse=True)[:top_n]
+        ranked_edges = sorted(betweenness.items(), key=lambda x: x[1], reverse=True)
         result = []
-        for (u, v), score in top_edges:
+        for (u, v), score in ranked_edges:
+            if _is_builtin_noise_node(G, u) or _is_builtin_noise_node(G, v):
+                continue
             for data in edge_datas(G, u, v):
                 result.append({
                     "source": G.nodes[u].get("label", u),
@@ -454,7 +465,7 @@ def _cross_community_surprises(
                     break
             if len(result) >= top_n:
                 break
-        return result
+        return result[:top_n]
 
     # Build node → community map
     node_community = _node_community_map(communities)
@@ -465,8 +476,10 @@ def _cross_community_surprises(
         cid_v = node_community.get(v)
         if cid_u is None or cid_v is None or cid_u == cid_v:
             continue
-        # Skip file hub nodes and plain structural edges
+        # Skip file hub nodes, builtin/stdlib stubs, and structural edges
         if _is_file_node(G, u) or _is_file_node(G, v):
+            continue
+        if _is_builtin_noise_node(G, u) or _is_builtin_noise_node(G, v):
             continue
         relation = data.get("relation", "")
         if relation in ("imports", "imports_from", "contains", "method"):

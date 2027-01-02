@@ -509,12 +509,20 @@ def label_communities_by_hub(
         if not present:
             labels[cid] = f"Community {cid}"
             continue
+
+        def _hub_name(n: str) -> str:
+            name = str(G.nodes[n].get("label") or n).strip()
+            return name[:-2] if name.endswith("()") else name
+
+        # A builtin/stdlib stub (json, argparse, ...) must not name the
+        # community when a real member exists (#6507); an all-noise
+        # community keeps its hub name. Local import: analyze imports
+        # cluster lazily, so this stays cycle-free.
+        from graphify.analyze import _BUILTIN_NOISE_LABELS
+        real = [n for n in present if _hub_name(n) not in _BUILTIN_NOISE_LABELS]
         # highest degree wins; ties broken by node id (ascending) for determinism
-        hub = min(present, key=lambda n: (-G.degree(n), str(n)))
-        name = str(G.nodes[hub].get("label") or hub).strip()
-        if name.endswith("()"):
-            name = name[:-2]
-        labels[cid] = name or f"Community {cid}"
+        hub = min(real or present, key=lambda n: (-G.degree(n), str(n)))
+        labels[cid] = _hub_name(hub) or f"Community {cid}"
     return labels
 
 
