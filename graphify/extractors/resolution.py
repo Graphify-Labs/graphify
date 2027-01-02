@@ -5522,10 +5522,9 @@ def _merge_decl_def_classes(
             if node.get("_objc_container_id") in mixed_container_files
         }
         container = next(iter(owners)) if len(owners) == 1 else None
-        protocol_files: set[str] = set()
-        class_files: set[str] = set()
-        if container is not None:
-            protocol_files, class_files = mixed_container_files[container]
+        protocol_files, class_files = (
+            mixed_container_files[container] if container is not None else (set(), set())
+        )
         for node in group:
             if node.get("_objc_protocol_member"):
                 key: object = "protocol"

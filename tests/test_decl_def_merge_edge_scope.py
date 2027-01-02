@@ -153,34 +153,6 @@ def test_merge_keeps_edges_to_a_live_protocol_id():
     assert all(n["id"] != "feature_feature_impl" for n in nodes)
 
 
-def test_merge_keeps_live_protocol_id_when_dropped_impl_shares_it():
-    from graphify.extractors.resolution import _merge_decl_def_classes
-
-    nodes = [
-        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
-         "source_file": "Feature.h"},
-        {"id": "feature_feature", "label": "<Feature>", "file_type": "code",
-         "source_file": "Feature.h"},
-        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
-         "source_file": "Feature.h", "_objc_class_base_id": "feature_feature"},
-        {"id": "feature_feature", "label": "Feature", "file_type": "code",
-         "source_file": "Feature.m"},
-        {"id": "other_other", "label": "Other", "file_type": "code",
-         "source_file": "Other.m"},
-    ]
-    edges = [
-        {"source": "other_other", "target": "feature_feature",
-         "relation": "implements", "source_file": "Other.m"},
-    ]
-    _merge_decl_def_classes(nodes, edges)
-    target = edges[0]["target"]
-    assert target == "feature_feature"
-    protocol = next(n for n in nodes if n["id"] == target)
-    assert protocol["label"] == "<Feature>"
-    cls = next(n for n in nodes if n["id"] == "feature_feature_class")
-    assert Path(cls["definition_file"]).name == "Feature.m"
-
-
 def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
     from graphify.extractors.resolution import _merge_decl_def_classes
 
@@ -189,6 +161,10 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
         {"id": "foo_class", "label": "Foo", "file_type": "code",
          "source_file": "Foo.h", "_objc_class_base_id": "foo"},
         {"id": "foo", "label": "Foo", "file_type": "code", "source_file": "Foo.m"},
+        {"id": "foo_bar", "label": "Foo_Bar", "file_type": "code",
+         "source_file": "Foo.h"},
+        {"id": "foo_bar", "label": "Foo_Bar", "file_type": "code",
+         "source_file": "Foo.m"},
         {"id": "foo_bar_render", "label": "-render", "file_type": "code",
          "source_file": "Foo.h", "_objc_container_id": "foo_bar"},
         {"id": "foo_bar_render", "label": "-render", "file_type": "code",
@@ -203,6 +179,14 @@ def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
     _merge_decl_def_classes(nodes, edges)
     renders = [n for n in nodes if n.get("label") == "-render"]
     assert len(renders) == 1
+    assert renders[0]["id"] == "foo_bar_render"
     assert Path(renders[0]["source_file"]).name == "Foo.h"
     assert Path(renders[0]["definition_file"]).name == "Foo.m"
+    bar = next(n for n in nodes if n["id"] == "foo_bar")
+    assert bar["label"] == "Foo_Bar"
+    assert Path(bar["source_file"]).name == "Foo.h"
+    assert Path(bar["definition_file"]).name == "Foo.m"
+    assert {(e["source"], e["target"]) for e in edges} == {
+        ("foo_bar", "foo_bar_render"),
+    }
     assert all("_objc_container_id" not in n for n in nodes)

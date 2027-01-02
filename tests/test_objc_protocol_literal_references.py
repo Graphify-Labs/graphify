@@ -399,3 +399,30 @@ def test_multiple_literals_keep_each_location(tmp_path):
         ("-feature", "<Feature>", "L5", "value"),
         ("-feature", "<Feature>", "L6", "value"),
     ]
+
+
+def test_protocol_id_stays_on_protocol_when_impl_shares_its_plain_id(tmp_path):
+    (tmp_path / "Feature.h").write_text(
+        "@protocol Feature\n@end\n"
+        "@interface Feature : NSObject\n@end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Feature.m").write_text(
+        "@implementation Feature\n@end\n",
+        encoding="utf-8",
+    )
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocols = [n for n in result["nodes"] if n.get("label") == "<Feature>"]
+    classes = [n for n in result["nodes"] if n.get("label") == "Feature"]
+    assert len(protocols) == 1
+    assert len(classes) == 1
+    protocol, cls = protocols[0], classes[0]
+    assert cls["id"] != protocol["id"]
+    assert Path(cls["source_file"]).name == "Feature.h"
+    assert Path(cls["definition_file"]).name == "Feature.m"
+    impl_contains = [
+        e for e in result["edges"]
+        if e.get("relation") == "contains" and Path(e.get("source_file", "")).name == "Feature.m"
+    ]
+    assert [e["target"] for e in impl_contains] == [cls["id"]]
