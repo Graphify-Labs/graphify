@@ -298,7 +298,7 @@ def _parse_pom(text: str) -> dict | None:
         for element in root.iter():
             if isinstance(element.tag, str) and element.tag.startswith(namespace):
                 element.tag = element.tag[len(namespace):]
-    aid = root.findtext("artifactId")
+    aid = (root.findtext("artifactId") or "").strip()
     gid = root.findtext("groupId") or root.findtext("parent/groupId")
     version = root.findtext("version") or root.findtext("parent/version")
     if not aid:
@@ -314,14 +314,54 @@ def _parse_pom(text: str) -> dict | None:
         ("project.parent.groupId", root.findtext("parent/groupId")),
         ("project.parent.version", root.findtext("parent/version")),
     ):
-        if value:
+        if value and value.strip():
             props.setdefault(key, value.strip())
+
+    _MAX_EXPANDED_LEN = 4096
+    resolved_cache: dict[str, str] = {}
 
     def _resolve(value: str | None) -> str | None:
         if not value:
             return value
-        return re.sub(r"\$\{([^}]+)\}", lambda m: props.get(m.group(1), m.group(0)), value.strip())
 
+        def expand(text: str, active: frozenset[str]) -> tuple[str, bool]:
+            hit_cycle = False
+
+            def replace(m: "re.Match[str]") -> str:
+                nonlocal hit_cycle
+                key = m.group(1)
+                if key not in props:
+                    return m.group(0)
+                if key in active or len(active) >= 100:
+                    # A property that refers back to itself (directly or through
+                    # others) is left unresolved instead of expanding forever.
+                    hit_cycle = True
+                    return m.group(0)
+                cached = resolved_cache.get(key)
+                if cached is not None:
+                    return cached
+                expanded, sub_cycle = expand(props[key], active | {key})
+                if len(expanded) > _MAX_EXPANDED_LEN:
+                    expanded = m.group(0)
+                if sub_cycle:
+                    hit_cycle = True
+                else:
+                    resolved_cache[key] = expanded
+                return expanded
+
+            out = re.sub(r"\$\{([^}]+)\}", replace, text)
+            if len(out) > _MAX_EXPANDED_LEN:
+                return text, hit_cycle
+            return out, hit_cycle
+
+        resolved, _ = expand(value.strip(), frozenset())
+        return resolved.strip()
+
+    aid = _resolve(aid)
+    if not aid:
+        return None
+    props["project.artifactId"] = aid
+    resolved_cache.clear()
     gid = _resolve(gid)
     version = _resolve(version)
     name = f"{gid}:{aid}" if gid else aid

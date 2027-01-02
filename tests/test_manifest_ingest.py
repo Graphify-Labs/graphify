@@ -314,3 +314,162 @@ def test_pom_inherits_groupid_and_resolves_properties(tmp_path):
                  if d.get("relation") == "depends_on"}
     assert frozenset(("org.acme:acme-server", "org.acme:acme-rsc")) in dep_edges
     assert frozenset(("org.acme:acme-web", "org.acme:acme-server")) in dep_edges
+
+
+def test_pom_strips_and_resolves_artifact_id(tmp_path):
+    """Multiline/whitespace artifactId must be stripped like groupId and dependency artifactId."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <groupId>com.example</groupId>
+  <artifactId>
+    my-service
+  </artifactId>
+  <version>1.0.0</version>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:my-service"
+
+
+def test_pom_ignores_whitespace_only_artifact_id(tmp_path):
+    """A whitespace-only <artifactId> must not emit a bogus package node."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <groupId>com.example</groupId>
+  <artifactId>   </artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert res["nodes"] == []
+    assert res["edges"] == []
+
+
+def test_pom_resolves_property_in_artifact_id(tmp_path):
+    """Maven property placeholders in <artifactId> should be resolved like groupId/version."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <svc.name>billing-api</svc.name>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${svc.name}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:billing-api"
+
+
+def test_pom_resolves_nested_property_in_artifact_id(tmp_path):
+    """An <artifactId> property whose value is itself a placeholder must resolve fully."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <lib.name>${base.name}</lib.name>
+    <base.name>core</base.name>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${lib.name}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+    assert res["nodes"][0]["label"] == "com.example:core"
+
+
+def test_pom_property_cycle_in_artifact_id_terminates(tmp_path):
+    """Cyclic property references must not loop forever."""
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <a>${b}</a>
+    <b>${a}</b>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${a}</artifactId>
+</project>""",
+        encoding="utf-8",
+    )
+    res = extract_package_manifest(pom)
+    assert len(res["nodes"]) == 1
+
+
+def test_pom_growing_self_referential_property_terminates(tmp_path):
+    """A property that expands to itself plus extra text must not grow forever."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<project>
+  <properties>
+    <x>${x}x</x>
+    <a>${b}x</a>
+    <b>${a}y</b>
+  </properties>
+  <groupId>com.example</groupId>
+  <artifactId>${x}</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>com.example</groupId>
+      <artifactId>${a}</artifactId>
+    </dependency>
+  </dependencies>
+</project>""",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        res = pool.submit(extract_package_manifest, pom).result(timeout=5)
+    assert len(res["nodes"]) == 1
+
+
+def test_pom_exponential_property_chain_terminates(tmp_path):
+    """Nested doubling property references must not expand exponentially."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    lines = ["    <p0>aa</p0>"]
+    for i in range(1, 31):
+        lines.append(f"    <p{i}>${{p{i - 1}}}${{p{i - 1}}}</p{i}>")
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        "<project>\n  <properties>\n"
+        + "\n".join(lines)
+        + "\n  </properties>\n  <groupId>com.example</groupId>\n"
+        + "  <artifactId>${p30}</artifactId>\n</project>",
+        encoding="utf-8",
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        res = pool.submit(extract_package_manifest, pom).result(timeout=5)
+    assert len(res["nodes"]) == 1
+
+
+def test_parse_pom_diamond_properties_linear_time(tmp_path):
+    # 30-level diamond would take 2^30 expansions without path-independent memoization
+    props_xml = ["<p0>leaf</p0>"]
+    for i in range(1, 31):
+        props_xml.append(f"<p{i}>${{p{i-1}}}-${{p{i-1}}}</p{i}>")
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        "<project>"
+        "<groupId>com.example</groupId>"
+        "<artifactId>${p30}</artifactId>"
+        f"<properties>{''.join(props_xml)}</properties>"
+        "</project>",
+        encoding="utf-8",
+    )
+    import concurrent.futures
+    from graphify.manifest_ingest import _parse_pom
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_parse_pom, pom.read_text(encoding="utf-8"))
+        result = fut.result(timeout=2.0)
+    assert result is not None
+    assert result["name"].startswith("com.example:")
