@@ -12,6 +12,7 @@ from collections import OrderedDict
 from pathlib import Path
 import threading
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
@@ -146,11 +147,33 @@ class _GraphContextCache:
         self._max_contexts = max_contexts
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._pinned: dict[str, dict] = {}
+        self._confidence_summaries: WeakKeyDictionary[nx.Graph, tuple[int, str]] = WeakKeyDictionary()
         self._lock = threading.Lock()
         # One in-flight build per (resolved_path, pinned); keyed separately
         # from `_entries`/`_pinned` so a rebuild in progress for one path
         # never blocks a lookup for another (#5177).
         self._loading: dict[tuple[str, bool], threading.Event] = {}
+
+    def confidence_summary(self, graph: nx.Graph) -> tuple[int, str]:
+        with self._lock:
+            cached = self._confidence_summaries.get(graph)
+        if cached is not None:
+            return cached
+
+        counts = {"EXTRACTED": 0, "INFERRED": 0, "AMBIGUOUS": 0}
+        total = 0
+        for _, _, data in graph.edges(data=True):
+            total += 1
+            level = data.get("confidence", "EXTRACTED")
+            if isinstance(level, str) and level in counts:
+                counts[level] += 1
+        summary = "".join(
+            f"{level}: {round(count / (total or 1) * 100)}%\n"
+            for level, count in counts.items()
+        )
+        with self._lock:
+            self._confidence_summaries[graph] = total, summary
+        return total, summary
 
     def _load_entry(self, resolved_path: str, key: tuple[int, int]) -> dict:
         """Build one entry for an already-resolved path and known file key.
@@ -3901,15 +3924,12 @@ def _build_server(graph_path: str):
         return "\n".join(lines)
 
     def _tool_graph_stats(_: dict) -> str:
-        confs = [d.get("confidence", "EXTRACTED") for _, _, d in G.edges(data=True)]
-        total = len(confs) or 1
+        edge_count, summary = _ctx_cache.confidence_summary(G)
         return (
             f"Nodes: {G.number_of_nodes()}\n"
-            f"Edges: {G.number_of_edges()}\n"
+            f"Edges: {edge_count}\n"
             f"Communities: {len(communities)}\n"
-            f"EXTRACTED: {round(confs.count('EXTRACTED')/total*100)}%\n"
-            f"INFERRED: {round(confs.count('INFERRED')/total*100)}%\n"
-            f"AMBIGUOUS: {round(confs.count('AMBIGUOUS')/total*100)}%\n"
+            f"{summary}"
             f"{_build_commit_line()}"
         )
 

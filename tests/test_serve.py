@@ -10,6 +10,7 @@ import networkx as nx
 from networkx.readwrite import json_graph
 
 from graphify.serve import (
+    _GraphContextCache,
     _node_arg,
     _int_arg,
     _strip_diacritics,
@@ -54,6 +55,30 @@ def _make_graph() -> nx.Graph:
     G.add_edge("n2", "n3", relation="imports", confidence="EXTRACTED", context="import")
     G.add_edge("n3", "n4", relation="uses", confidence="EXTRACTED")
     return G
+
+
+def test_graph_confidence_summary_is_cached_per_loaded_graph(monkeypatch):
+    cache = _GraphContextCache(1)
+    graph = nx.MultiDiGraph()
+    graph.graph["_confidence_counts"] = {"EXTRACTED": 100}
+    graph.add_edge("a", "b")
+    graph.add_edge("a", "b", confidence="INFERRED")
+    graph.add_edge("b", "c", confidence="AMBIGUOUS")
+    graph.add_edge("c", "d", confidence=[])
+    graph.add_edge("d", "a", confidence={})
+
+    expected = (5, "EXTRACTED: 20%\nINFERRED: 20%\nAMBIGUOUS: 20%\n")
+    assert cache.confidence_summary(graph) == expected
+
+    def unexpected_scan(**kwargs):
+        pytest.fail("cached graph scanned again")
+
+    monkeypatch.setattr(graph, "edges", unexpected_scan)
+    assert cache.confidence_summary(nx.Graph()) == (
+        0, "EXTRACTED: 0%\nINFERRED: 0%\nAMBIGUOUS: 0%\n"
+    )
+    assert cache.confidence_summary(graph) == expected
+    assert graph.graph["_confidence_counts"] == {"EXTRACTED": 100}
 
 
 # --- _communities_from_graph ---
