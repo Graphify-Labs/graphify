@@ -97,3 +97,29 @@ def test_file_node_keeps_its_edges_when_a_stub_shares_its_id(tmp_path):
         e for e in links
         if e.get("relation") == "contains" and e.get("source") == e.get("target")
     ]
+
+
+def test_file_node_keeps_its_id_when_the_stub_names_no_definition(tmp_path):
+    """A stub whose name is defined nowhere must not take the file node's id.
+
+    Nothing can bind the stub in this batch, so salting the file node only moves
+    every edge that names the module onto a path-salted id. Salting the stub keeps
+    the module's canonical id and its own references together (#6500 follow-up).
+    """
+    import json
+    from pathlib import Path
+
+    from graphify.paths import GRAPHIFY_OUT_NAME
+    from graphify.watch import _rebuild_code
+
+    (tmp_path / "minhash.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "u.py").write_text(
+        "from minhash import MinHash\n\ndef f() -> MinHash:\n    return MinHash()\n",
+        encoding="utf-8",
+    )
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False) is True
+
+    graph = json.loads((tmp_path / GRAPHIFY_OUT_NAME / "graph.json").read_text(encoding="utf-8"))
+    ids = {node["id"] for node in graph["nodes"]}
+    assert "minhash" in ids
+    assert not [nid for nid in ids if nid.startswith("minhash_py")]
