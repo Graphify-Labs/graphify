@@ -3049,6 +3049,9 @@ def sweep_stranded_stubs(
             isinstance(node, dict)
             and not node.get("source_file")
             and node.get("file_type") == "code"
+            # Machine-minted AST placeholders only: a curated or semantic node
+            # never carries the AST tier marker, so it is never collected here.
+            and _is_ast_tier(node)
             and node.get("id") not in live
             and node.get("id") not in members
         ):
