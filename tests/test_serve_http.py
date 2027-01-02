@@ -603,3 +603,29 @@ def test_ipv6_loopback_bind_still_rejects_foreign_host_header(tmp_path):
     with _client(app) as client:
         resp = client.post("/mcp", headers={**_MCP_HEADERS, "Host": "evil.example:8080"}, json=_INIT_BODY)
         assert resp.status_code == 421
+
+
+# --- get_neighbors direction ------------------------------------------------------
+
+
+def test_get_neighbors_direction_over_mcp(tmp_path):
+    """`direction` reaches the tool through MCP, is advertised in the schema, and a bad
+    value answers with an error string instead of raising."""
+    from tests.test_get_neighbors_direction import N_IN, N_OUT, _hub_graph_json
+
+    app = serve_mod._build_http_app(_hub_graph_json(tmp_path), json_response=True)
+    with _client(app) as client:
+        headers = _init_session(client)
+        listed = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool = next(t for t in listed.json()["result"]["tools"] if t["name"] == "get_neighbors")
+        assert tool["inputSchema"]["properties"]["direction"]["enum"] == ["in", "out", "both"]
+
+        incoming = _call_tool(client, headers, "get_neighbors", {"label": "svc.ts", "direction": "in"}, rid=3)
+        assert incoming.count("  <-- ") == N_IN + 1 and "  --> " not in incoming, incoming
+
+        both = _call_tool(client, headers, "get_neighbors", {"label": "svc.ts", "token_budget": 300}, rid=4)
+        assert both.startswith("[!] TRUNCATED:"), both
+        assert f"{N_IN + 1} incoming <--" in both, both
+
+        bad = _call_tool(client, headers, "get_neighbors", {"label": "svc.ts", "direction": "up"}, rid=5)
+        assert bad == "error: direction must be one of: in, out, both", bad
