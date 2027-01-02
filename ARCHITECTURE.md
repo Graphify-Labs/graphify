@@ -115,6 +115,16 @@ it has saved records or is a JS/TS module file (Vue, Svelte and Astro
 included) that imports can resolve to. A Helm template that never parsed is
 retried without blocking the save.
 
+After a C# method reorder, `graphify update` and watch match incoming
+calls by signature within the same owner and method name (#6512). The
+first declaration keeps the plain ID, which can now name a different
+overload. An unchanged set of signatures with distinct fixed argument
+counts lets the update retarget saved AST calls without re-extracting
+the callers. If a referenced overload set changes or its argument counts
+overlap, the update reruns resolution with the cached per-file ASTs.
+For a graph already missing calls from a previous update, run
+`graphify update . --force` once to rebuild the baseline.
+
 Editing a Python package's `__init__.py` refreshes its live importers in
 both incremental commands. The walk continues through package initializers
 that can re-export a binding, stopping at ordinary clients. A function-local

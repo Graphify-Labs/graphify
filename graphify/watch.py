@@ -2346,6 +2346,83 @@ def _referenced_unscanned_identities(
     return referenced - produced_by_itself
 
 
+def _csharp_overload_targets(previous: dict, fresh: dict) -> dict[str, str] | None:
+    """Map old call targets across a C# overload reorder (#6512).
+
+    The first overload keeps the plain ID, even when a different signature
+    becomes first. Only reuse a binding if the same owner's signatures are
+    unchanged and each accepts a different, fixed argument count. Otherwise
+    the stored call edge lacks the argument information to resolve it again.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.extractors.csharp import (
+        bare_csharp_method_label, is_csharp_constructor_node,
+        is_csharp_explicit_interface_node,
+    )
+
+    def families(graph: dict, owners: set[str] | None = None) -> dict:
+        methods = {
+            e.get("target"): e.get("source")
+            for e in graph.get("links", graph.get("edges", []))
+            if e.get("relation") == "method" and _is_ast_tier(e)
+            and (owners is None or e.get("source") in owners)
+        }
+        groups: dict = {}
+        for node in graph.get("nodes", []):
+            owner = methods.get(node.get("id"))
+            if not owner or not _is_ast_tier(node):
+                continue
+            name = bare_csharp_method_label(node.get("label"), node.get("source_file"))
+            if (not name or is_csharp_constructor_node(node)
+                    or is_csharp_explicit_interface_node(node)):
+                continue
+            meta = node.get("metadata") or {}
+            if not isinstance(meta, dict):
+                meta = {}
+            key = (owner, name, meta.get("namespace"))
+            arity = meta.get("arity")
+            if "min_arity" in meta or meta.get("variadic") or meta.get("extension"):
+                arity = None
+            groups.setdefault(key, {})[node["id"]] = (meta.get("signature"), arity)
+        return groups
+
+    new = families(fresh)
+    if not new:
+        return {}
+    old = families(previous, {owner for owner, _, _ in new})
+    remap = {}
+    uncertain = set()
+    for key in old.keys() & new.keys():
+        before, after = old[key], new[key]
+        if before == after or len(before) == len(after) == 1:
+            continue
+        # Compare the complete family, not just the two IDs that survived.
+        if (len(before) != len(after)
+                or any(not isinstance(sig, str) or not isinstance(arity, int)
+                       for sig, arity in (*before.values(), *after.values()))
+                or len({arity for _, arity in after.values()}) != len(after)
+                or set(before.values()) != set(after.values())):
+            uncertain.update(before)
+            continue
+        targets = {signature: nid for nid, signature in after.items()}
+        for nid, signature in before.items():
+            if targets[signature] != nid:
+                remap[nid] = targets[signature]
+
+    if uncertain or remap:
+        for edge in previous.get("links", previous.get("edges", [])):
+            if edge.get("relation") != "calls" or not _is_ast_tier(edge):
+                continue
+            target = edge.get("target")
+            if target in uncertain:
+                return None
+            if target in remap and (
+                edge.get("reverse_call") or effective_suffix(edge.get("source_file") or "") != ".cs"
+            ):
+                return None
+    return remap
+
+
 def _reconcile_existing_graph(
     existing_graph: Path,
     result: dict,
@@ -2358,6 +2435,7 @@ def _reconcile_existing_graph(
     full_rebuild: bool,
     deleted_paths: set[str],
     deleted_source_identities: set[str],
+    csharp_targets: dict[str, str] | None = None,
     is_ignored_always: Callable[[Path], bool] | None = None,
     is_ignored_full: Callable[[Path], bool] | None = None,
 ) -> tuple[dict, dict]:
@@ -2702,13 +2780,18 @@ def _reconcile_existing_graph(
             )
 
         existing_edges = existing.get("links", existing.get("edges", []))
-        preserved_edges = [
-            edge
-            for edge in existing_edges
-            if edge.get("source") in all_ids
-            and edge.get("target") in all_ids
-            and not _edge_evicted(edge)
-        ]
+        # Rebind before testing membership: a salted ID can disappear, and
+        # the plain ID can survive with a different meaning. Leave the saved
+        # graph intact for topology comparison and keep call-site provenance.
+        preserved_edges = []
+        for edge in existing_edges:
+            if edge.get("source") not in all_ids or _edge_evicted(edge):
+                continue
+            if (csharp_targets and edge.get("relation") == "calls"
+                    and edge.get("target") in csharp_targets and _is_ast_tier(edge)):
+                edge = {**edge, "target": csharp_targets[edge["target"]]}
+            if edge.get("target") in all_ids:
+                preserved_edges.append(edge)
         # `reverse_import` stands for the target file's import back, which the
         # undirected build dropped in favour of this edge (#4839); `reverse_call`
         # is the same for a dropped mutual-call leg (#5944). That import or call
@@ -4240,6 +4323,7 @@ def _rebuild_code_inner(
         # AST cache entry replays how their imports resolved before the change,
         # so they are parsed again rather than served from it.
         neighbour_partners: list[Path] = []
+        ctx_graph: dict = {}
         if changed_paths is not None and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -4433,6 +4517,7 @@ def _rebuild_code_inner(
                 resolution_context_nodes = []
                 resolution_context_edges = []
                 resolution_context_stub_ids = set()
+                ctx_graph = {}
 
         commit = _git_head(cwd=watch_root)
         result = extract(
@@ -4446,6 +4531,16 @@ def _rebuild_code_inner(
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,
         }
+        csharp_targets = {}
+        if ctx_graph and any(effective_suffix(p) == ".cs" for p in extract_targets):
+            csharp_targets = _csharp_overload_targets(ctx_graph, result)
+            if csharp_targets is None:
+                # Re-run resolution with the cached per-file ASTs when
+                # signatures changed or argument counts cannot select uniquely.
+                changed_paths = None
+                extract_targets = [p for p in code_files if p not in semantic_doc_files]
+                result = extract(extract_targets, cache_root=watch_root,
+                                 refresh_paths=neighbour_partners or None)
         _rebase_relative_source_files(result, watch_root, project_root)
 
         # Extraction is over: everything reachable is live for the rest of the
@@ -4530,6 +4625,7 @@ def _rebuild_code_inner(
                 full_rebuild=changed_paths is None,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,
+                csharp_targets=csharp_targets,
                 is_ignored_always=_ignored_always,
                 is_ignored_full=_ignored_full,
             )
