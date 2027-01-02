@@ -1462,23 +1462,128 @@ def _rebuild_lock(out_dir: Path, *, blocking: bool = False):
                 lock_path.unlink()
 
 
+# Job Object holding this process on Windows. Kept for the process lifetime: the
+# job is KILL_ON_JOB_CLOSE, so closing its last handle would end the rebuild.
+_windows_job_handle: int | None = None
+
+
+def _apply_windows_job_limits(memory_limit: int | None) -> bool:
+    """Put this process in a Job Object: the Windows counterpart of nice + rlimit (#6155).
+
+    Lowers the priority class and, when ``memory_limit`` (bytes) is given, caps
+    the committed memory of each process, as RLIMIT_AS does per process. Pool
+    workers started later inherit the job and end with this process. Returns
+    False, leaving the process unlimited, if the job cannot be set up.
+    """
+    global _windows_job_handle
+    if sys.platform != "win32":
+        return False
+    if _windows_job_handle is not None:
+        return True
+
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", ctypes.c_ulonglong * 6),  # IO_COUNTERS, unused here
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    limits = ExtendedLimits()
+    basic = limits.BasicLimitInformation
+    basic.LimitFlags = 0x20 | 0x2000  # PRIORITY_CLASS | KILL_ON_JOB_CLOSE
+    basic.PriorityClass = 0x4000  # BELOW_NORMAL_PRIORITY_CLASS
+    if memory_limit is not None:
+        basic.LimitFlags |= 0x100  # PROCESS_MEMORY
+        # ctypes wraps an oversized int silently, which would tighten the cap.
+        limits.ProcessMemoryLimit = min(memory_limit, ctypes.c_size_t(-1).value)
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # Without prototypes ctypes passes and returns C ints, truncating handles.
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (OSError, AttributeError):
+        return False
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return False
+    # 9 = JobObjectExtendedLimitInformation. Configure first, then join the job.
+    if not (
+        kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
+        kernel32.CloseHandle(job)
+        return False
+    _windows_job_handle = job
+    return True
+
+
 def _apply_resource_limits() -> None:
     """Best-effort nice + memory cap. Called from inline hook scripts.
 
     GRAPHIFY_REBUILD_MEMORY_LIMIT_MB caps RSS-ish memory. Uses RLIMIT_DATA on
-    macOS (RLIMIT_AS is unreliable under Apple's libmalloc) and RLIMIT_AS on
-    Linux. Silently skips if the platform doesn't support it.
+    macOS (RLIMIT_AS is unreliable under Apple's libmalloc), RLIMIT_AS on Linux
+    and a Job Object on Windows, where neither ``resource`` nor ``os.nice``
+    exists (#6155). Skips what the platform doesn't support; a value that is not
+    a whole number of MB, or a cap Windows refuses, is reported on stderr.
     """
+    mb = os.environ.get("GRAPHIFY_REBUILD_MEMORY_LIMIT_MB", "").strip()
+    limit: int | None = None
+    if mb:
+        try:
+            limit = int(mb) * 1024 * 1024
+        except ValueError:
+            pass
+        if limit is None or (sys.platform == "win32" and limit <= 0):
+            limit = None
+            print(
+                f"[graphify] GRAPHIFY_REBUILD_MEMORY_LIMIT_MB={mb!r} is not a valid "
+                "number of MB; no memory cap applied",
+                file=sys.stderr,
+            )
+    if sys.platform == "win32":
+        if not _apply_windows_job_limits(limit) and limit is not None:
+            print(
+                "[graphify] could not apply GRAPHIFY_REBUILD_MEMORY_LIMIT_MB; "
+                "rebuilding without a memory cap",
+                file=sys.stderr,
+            )
+        return
     try:
         os.nice(10)
     except (OSError, AttributeError):
         pass
-    mb = os.environ.get("GRAPHIFY_REBUILD_MEMORY_LIMIT_MB", "").strip()
-    if not mb:
-        return
-    try:
-        limit = int(mb) * 1024 * 1024
-    except ValueError:
+    if limit is None:
         return
     try:
         import resource
