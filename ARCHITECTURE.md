@@ -381,11 +381,19 @@ per-file cache loading, including on changed-file extractions with unchanged
 resolution context; it does not change callback or function-local import handling.
 Explicitly supplied callers outside the scan root retain their existing fallback.
 Previously emitted false edges are removed when their caller is re-extracted.
-The binding is constrained to the module the import names directly; a call through
-a plain (non-package) module that re-exports a same-named symbol from elsewhere is
-left unresolved rather than chased one hop further, so a genuinely ambiguous
-re-export is dropped instead of guessed (package `__init__` re-exports still
-resolve through the symbol-resolution pass).
+A bare call through an unconditional module-level named import can follow a
+chain of ordinary Python modules to a uniquely bound top-level function or
+class. Each module must bind the exact imported name, including explicit aliases.
+Conditional, wildcard and function-local forwarding imports supply no binding
+for this pass. Unavailable or cyclic origins remain unresolved. Package
+initializer re-exports use their existing resolver.
+
+The caller's file record retains the paths used to resolve a module re-export.
+Incremental commands refresh callers when one of those paths changes, including
+an unresolved binding that may become a re-export. The resolver reads requested
+bindings from unchanged modules in the indexed corpus without replacing those
+modules' records. Run `graphify update . --force` to refresh unchanged callers
+in graphs built before module re-export resolution was added.
 
 A Python lambda parameter shadows same-named callables in its body. Bare calls
 through that parameter and references to it as a callback skip both in-file

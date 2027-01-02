@@ -1041,8 +1041,9 @@ def _py_shadowed_importers(
     stored_edges: list[dict],
     identity: "Callable[[str], str | None]",
     exclude: "set[Path]",
+    deleted: "set[str] | None" = None,
 ) -> list[Path]:
-    """Importers affected by a new module or a change to a package's exports."""
+    """Importers affected by module shadowing or changes to recorded export paths."""
     corpus: dict[str, Path] = {}
     for path in code_files:
         if path.suffix.lower() not in _PY_SHADOW_SUFFIXES:
@@ -1054,15 +1055,21 @@ def _py_shadowed_importers(
         if key:
             corpus[key] = absolute
 
+    have = {key for p in targets if (key := identity(str(p)))}
+    changed = have | (deleted or set())
+    partners: set[str] = set()
     node_source: dict[str, str] = {}
     for node in stored_nodes:
         nid = node.get("id")
         source = identity(str(node.get("source_file"))) if node.get("source_file") else None
         if isinstance(nid, str) and source:
             node_source[nid] = source
+        dependencies = node.get("_python_reexport_dependencies")
+        if (source in corpus and source not in have and isinstance(dependencies, list)
+                and any(isinstance(path, str) and identity(path) in changed for path in dependencies)):
+            partners.add(source)
     stored_sources = set(node_source.values())
 
-    have = {key for p in targets if (key := identity(str(p)))}
     shadowed_targets: set[str] = set()
     enclosing_inits: set[str] = set()
     for source in have - stored_sources:
@@ -1077,7 +1084,7 @@ def _py_shadowed_importers(
         key for key in have & stored_sources if key in corpus and corpus[key].name == "__init__.py"
     }
     if not shadowed_targets and not changed_inits:
-        return []
+        return [corpus[key] for key in sorted(partners)]
 
     watched = shadowed_targets.copy()
     exported: set[str] = set()
@@ -1092,7 +1099,6 @@ def _py_shadowed_importers(
             if edge.get("_python_reexport_names") and isinstance(edge.get("target"), str)
             and node_source.get(str(edge.get("source"))) in changed_inits
         }
-    partners: set[str] = set()
     importers: dict[str, set[str]] = {}
     for edge in stored_edges:
         if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
@@ -1248,7 +1254,7 @@ def _incremental_partners(
     )
     widened = widened + shadowed
     py_shadowed = _py_shadowed_importers(
-        widened, code_files, nodes, edges, identity, exclude,
+        widened, code_files, nodes, edges, identity, exclude, deleted,
     )
     widened = widened + py_shadowed
     barrel = _js_barrel_importers(

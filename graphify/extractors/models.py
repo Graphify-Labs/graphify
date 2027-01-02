@@ -143,6 +143,8 @@ class _SymbolResolutionFacts:
     namespace_exports: list[_NamespaceExportFact] = field(default_factory=list)
     uses: list[_SymbolUseFact] = field(default_factory=list)
     python_unresolved_imports: dict[Path, dict[str, str]] = field(default_factory=dict)
+    python_module_reexports: dict[tuple[Path, str], tuple[Path, str]] = field(default_factory=dict)
+    python_module_callable_bindings: set[tuple[Path, str]] = field(default_factory=set)
     js_module_value_aliases: set[tuple[Path, str, str]] = field(default_factory=set)
     js_module_function_lines: set[tuple[Path, str, int]] = field(default_factory=set)
     # File-to-file submodule imports from `from pkg import submod` (#1146).

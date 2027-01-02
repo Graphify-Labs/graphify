@@ -109,6 +109,80 @@ def test_internal_import_still_resolves_to_its_declared_module(tmp_path: Path, a
     assert _calls(result) == {("check()", "text()", "tools/convert.py", "EXTRACTED")}
 
 
+def test_python_call_through_plain_module_reexport(tmp_path: Path) -> None:
+    app = _write(tmp_path, "app.py", "from bridge import target\ndef start(): return target()\n")
+    bridge = _write(tmp_path, "bridge.py", "from core import target\n")
+    core = _write(tmp_path, "core.py", "def target(): pass\n")
+    decoy = _write(tmp_path, "other.py", "def target(): pass\n")
+    options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
+    for _ in range(2):
+        result = extract([app, bridge, core, decoy], **options)
+        assert _calls(result) == {("start()", "target()", "core.py", "EXTRACTED")}
+
+    incremental = extract(
+        [app], **options,
+        resolution_context_nodes=result["nodes"],
+        resolution_context_edges=result["edges"],
+    )
+    assert _calls(incremental, result["nodes"]) == _calls(result)
+
+
+def test_python_call_through_aliased_module_reexport_chain(tmp_path: Path) -> None:
+    paths = [
+        _write(tmp_path, "core.py", "def target(): pass\n"),
+        _write(tmp_path, "relay.py", "from core import target as relay\n"),
+        _write(tmp_path, "bridge.py", "from relay import relay as public\n"),
+        _write(tmp_path, "app.py", "from bridge import public as run\ndef start(): return run()\n"),
+    ]
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    assert _calls(result) == {("start()", "target()", "core.py", "EXTRACTED")}
+    assert not any(edge["relation"] == "re_exports" for edge in result["edges"])
+
+
+@pytest.mark.parametrize("bridge_source", [
+    "from outside import target\n",
+    "from core import target\ntarget = None\n",
+    "from core import target\ndel target\n",
+    "def setup():\n    from core import target\n",
+    "class Scope:\n    from core import target\n",
+    "from core import *\n",
+    "from core import target\nfrom app import *\n",
+    "from core import target\nif flag:\n    from app import *\n",
+    "if flag:\n    from core import target\nelse:\n    from other import target\n",
+    "from app import target\n",
+])
+def test_plain_module_reexport_needs_an_unambiguous_module_binding(tmp_path: Path, bridge_source: str) -> None:
+    paths = [
+        _write(tmp_path, "core.py", "def target(): pass\n"),
+        _write(tmp_path, "other.py", "def target(): pass\n"),
+        _write(tmp_path, "bridge.py", bridge_source),
+        _write(tmp_path, "app.py", "from bridge import target\ndef start(): return target()\n"),
+    ]
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    assert not _calls(result)
+
+
+@pytest.mark.parametrize(("core_source", "app_body", "expected"), [
+    ("def target(): pass\ntarget = None\n", "def start(): return target()\n", set()),
+    ("class Scope:\n    def target(self): pass\n", "def start(): return target()\n", set()),
+    ("def target(): pass\n", "def start(target): return target()\n", set()),
+    ("def target(): pass\n", "def start():\n    target = None\n    return target()\n", set()),
+    ("def target(): pass\n", "def start():\n    from other import target\n    return target()\n",
+     {("start()", "target()", "other.py", "EXTRACTED")}),
+])
+def test_plain_module_reexport_respects_lexical_bindings(
+    tmp_path: Path, core_source: str, app_body: str, expected: set[tuple[str, str, str, str]],
+) -> None:
+    paths = [
+        _write(tmp_path, "core.py", core_source),
+        _write(tmp_path, "other.py", "def target(): pass\n"),
+        _write(tmp_path, "bridge.py", "from core import target\n"),
+        _write(tmp_path, "app.py", "from bridge import target\n" + app_body),
+    ]
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    assert _calls(result) == expected
+
+
 def test_local_definition_can_shadow_external_import(tmp_path: Path) -> None:
     caller = _write(
         tmp_path, "app/migrate.py",
