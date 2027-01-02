@@ -866,7 +866,8 @@ def extract_bash_source(
             return
 
         if t == "command":
-            if is_inside_expansion(node):
+            in_expansion = is_inside_expansion(node)
+            if in_expansion and not _bash_call_in_command_allowed(node):
                 return
             if gha_mode and any(c.type == "ERROR" or c.is_error for c in node.children):
                 return
@@ -879,6 +880,13 @@ def extract_bash_source(
                         if c.type in ("word", "string", "concatenation")
                         and c != cmd_name_node]
                 if cmd in _BASH_SOURCE_COMMANDS and cmd not in defined_functions:
+                    if in_expansion:
+                        # `x=$(source lib.sh)` runs in a subshell we do not model;
+                        # keep the suppression for the source itself, but a
+                        # substitution in its arguments still runs a script.
+                        for child in node.children:
+                            walk(child, parent_nid)
+                        return
                     # find the path argument (first word after command name)
                     if args:
                         raw = _read_text(args[0], source).strip().strip("'\"")
@@ -964,6 +972,13 @@ def extract_bash_source(
                                      line_of(node.start_point[0]),
                                      confidence="INFERRED", context="script_invocation",
                                      target_file=str(target_path))
+            # A command nested in an argument's expansion (`echo "$(./b.sh)"`),
+            # under a prefix assignment (`X=$(./b.sh) true`) or inside `${...}`
+            # sits below this command node, so it is never reached by the
+            # generic descent below (#5705). The command's own handling is done;
+            # a `$(fn)` used as its name stays suppressed by the expansion guard.
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         if t == "declaration_command":
